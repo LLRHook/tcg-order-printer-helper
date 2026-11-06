@@ -6,8 +6,8 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -232,16 +232,49 @@ fn stable_error(code: &str) -> bool {
 
 fn worker_reply(reply: Value, request: &Value) -> Option<Value> {
     if reply["ok"] == false {
+        if [
+            "state",
+            "orderId",
+            "requestId",
+            "job",
+            "pages",
+            "sheets",
+            "reusedRequest",
+            "printer",
+            "helperVersion",
+            "protocolVersion",
+            "clickIdempotency",
+        ]
+        .iter()
+        .any(|key| reply.get(*key).is_some())
+        {
+            return None;
+        }
         let code = reply["error"].as_str()?;
         return stable_error(code).then(|| rejection(code));
     }
-    if reply["ok"] != true {
+    if reply["ok"] != true || reply.get("error").is_some() {
         return None;
     }
     let keys: &[&str] = if request["command"] == "ping" {
         if reply["state"] != "ready"
             || reply["protocolVersion"] != 2
-            || !reply["printer"].is_string()
+            || !reply["printer"].as_str().is_some_and(|s| {
+                !s.trim().is_empty()
+                    && s.len() <= 255
+                    && !s.chars().any(|c| c.is_control() || c == '/' || c == '\\')
+            })
+            || reply.get("helperVersion").is_some_and(|v| {
+                !v.as_str().is_some_and(|s| {
+                    !s.is_empty()
+                        && s.len() <= 80
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
+                })
+            })
+            || reply
+                .get("clickIdempotency")
+                .is_some_and(|v| v != "request-id")
         {
             return None;
         }
@@ -260,8 +293,17 @@ fn worker_reply(reply: Value, request: &Value) -> Option<Value> {
                 reply["state"].as_str(),
                 Some("completed" | "submitted" | "duplicate")
             )
-            || reply["job"].as_str().is_none_or(|s| s.is_empty())
+            || reply["job"].as_str().is_none_or(|s| {
+                s.is_empty()
+                    || s.len() > 255
+                    || s.chars()
+                        .any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '\\')
+            })
             || reply["pages"].as_u64().is_none_or(|n| n == 0)
+            || reply
+                .get("sheets")
+                .is_some_and(|v| !v.is_null() && v.as_u64().is_none())
+            || reply.get("reusedRequest").is_some_and(|v| !v.is_boolean())
         {
             return None;
         }
@@ -290,8 +332,9 @@ fn worker_reply(reply: Value, request: &Value) -> Option<Value> {
 
 struct Worker {
     child: Child,
-    input: Option<ChildStdin>,
+    requests: Option<SyncSender<Value>>,
     replies: Receiver<Result<Value, ()>>,
+    writer: Option<JoinHandle<()>>,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -307,11 +350,24 @@ impl Worker {
             // diagnostics too, so dependency errors cannot disclose paths.
             .stderr(Stdio::null())
             .spawn()?;
-        let input = child.stdin.take();
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("worker pipe unavailable"))?;
         let mut output = child
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("worker pipe unavailable"))?;
+        let (requests, pending) = mpsc::sync_channel::<Value>(1);
+        // Keep a single writer for this worker's lifetime. A stalled pipe must
+        // not prevent the caller from reaching the exchange deadline.
+        let writer = thread::spawn(move || {
+            while let Ok(request) = pending.recv() {
+                if write_frame(&mut input, &request, MAX_MESSAGE).is_err() {
+                    break;
+                }
+            }
+        });
         let (sender, replies) = mpsc::sync_channel(1);
         let reader = thread::spawn(move || loop {
             let reply = read_frame(&mut output, MAX_REPLY)
@@ -326,30 +382,41 @@ impl Worker {
         });
         Ok(Self {
             child,
-            input,
+            requests: Some(requests),
             replies,
+            writer: Some(writer),
             reader: Some(reader),
         })
     }
 
     fn call(&mut self, request: &Value) -> Option<Value> {
-        write_frame(self.input.as_mut()?, request, MAX_MESSAGE).ok()?;
-        let reply = self
-            .replies
-            .recv_timeout(Duration::from_secs(120))
-            .ok()?
-            .ok()?;
+        self.call_with_timeout(request, Duration::from_secs(120))
+    }
+
+    fn call_with_timeout(&mut self, request: &Value, timeout: Duration) -> Option<Value> {
+        // There is only one outstanding call. Never wait on a full channel or
+        // restart/resubmit after a timed-out write or reply.
+        self.requests.as_ref()?.try_send(request.clone()).ok()?;
+        let reply = self.replies.recv_timeout(timeout).ok()?.ok()?;
         worker_reply(reply, request)
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.input.take();
+        self.requests.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+        for handle in [self.writer.take(), self.reader.take()]
+            .into_iter()
+            .flatten()
+        {
+            // The owned worker has been reaped. An inherited pipe in a stuck
+            // descendant must not turn cleanup into another unbounded wait.
+            // The host exits on this failure; remaining I/O threads detach.
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -596,5 +663,102 @@ mod tests {
         let mut wrong = reply;
         wrong["orderId"] = json!("ZZZZ9999-XX0000-12345");
         assert!(worker_reply(wrong, &request).is_none());
+    }
+
+    #[test]
+    fn malformed_worker_metadata_and_hybrid_outcomes_are_rejected() {
+        let request = validate(message(), &conf()).unwrap();
+        let valid = json!({"ok":true,"state":"completed","orderId":request["orderId"],"requestId":request["requestId"],"job":"Label-7","pages":2});
+        for (key, value) in [
+            ("error", json!("PREVIOUS_SUBMISSION_NEEDS_QUEUE_CHECK")),
+            ("error", Value::Null),
+            (
+                "sheets",
+                json!({"privatePath":"/synthetic/private/slip.pdf"}),
+            ),
+            ("sheets", json!(-1)),
+            ("reusedRequest", json!({"retrySafe":true})),
+            ("reusedRequest", Value::Null),
+        ] {
+            let mut bad = valid.clone();
+            bad[key] = value;
+            assert!(worker_reply(bad, &request).is_none(), "{key}");
+        }
+        let mut nullable = valid;
+        nullable["sheets"] = Value::Null;
+        nullable["reusedRequest"] = json!(true);
+        assert!(worker_reply(nullable, &request).is_some());
+        assert!(worker_reply(
+            json!({"ok":false,"error":"PDF_ORDER_MISMATCH","state":"completed"}),
+            &request
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn ping_metadata_must_have_protocol_types() {
+        let request = json!({"command":"ping"});
+        let valid = json!({"ok":true,"state":"ready","protocolVersion":2,"printer":"Label","helperVersion":"1.0.0","clickIdempotency":"request-id"});
+        assert!(worker_reply(valid.clone(), &request).is_some());
+        for (key, value) in [
+            (
+                "helperVersion",
+                json!({"privatePath":"/synthetic/private/runtime"}),
+            ),
+            ("helperVersion", json!("/synthetic/private/runtime")),
+            ("clickIdempotency", json!([])),
+            ("clickIdempotency", json!("unknown")),
+            ("printer", json!("")),
+            ("printer", json!("/synthetic/private/printer")),
+        ] {
+            let mut bad = valid.clone();
+            bad[key] = value;
+            assert!(worker_reply(bad, &request).is_none(), "{key}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_worker_writes_obey_the_exchange_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Instant, SystemTime, UNIX_EPOCH};
+        let root = env::temp_dir().join(format!(
+            "tcg-host-deadline-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let script = root.join("nonreading-worker");
+        fs::write(&script, "#!/bin/sh\nexec /bin/sleep 2\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut worker = Worker::start(
+            &script,
+            &root,
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+        )
+        .unwrap();
+        let start = Instant::now();
+        assert!(worker
+            .call_with_timeout(
+                &json!({"payload":"x".repeat(1024*1024)}),
+                Duration::from_millis(100)
+            )
+            .is_none());
+        let exchange_elapsed = start.elapsed();
+        let cleanup_start = Instant::now();
+        drop(worker);
+        let cleanup_elapsed = cleanup_start.elapsed();
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            exchange_elapsed < Duration::from_secs(1),
+            "blocked write escaped deadline: {exchange_elapsed:?}"
+        );
+        assert!(
+            cleanup_elapsed < Duration::from_secs(1),
+            "cleanup blocked: {cleanup_elapsed:?}"
+        );
     }
 }

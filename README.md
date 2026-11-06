@@ -54,6 +54,8 @@ An exact retry reuses the recorded job. Reusing that request ID for another orde
 
 Native messaging uses host `io.github.llrhook.tcg_order_printer`, protocol version 2. `ping` takes `{ "command": "ping" }` and reports `nativeHost: "rust"` when ready. Printing takes `{ "command": "print", "orderId": "...", "requestId": "UUID", "pdfBase64": "..." }`. Successful print replies retain the order ID, normalized request UUID and job handle. Refusals use `{ "ok": false, "error": "STABLE_CODE" }`, without addresses, file paths or tracebacks. A lost or invalid processor response closes the connection after a stable local-helper error; Rust never restarts and resubmits that request within the session.
 
+Rust validates optional response metadata too. A success mixed with an error, or malformed sheet counts, replay flags or readiness metadata, is refused instead of being reported as completed. The 120-second exchange deadline covers both writing the request and waiting for a response. A stalled write cannot prevent Rust from terminating and reaping its worker; cleanup does not wait indefinitely on inherited I/O pipes.
+
 | Refusal | Action |
 |---|---|
 | `SETUP_REQUIRED`, `PRINTER_NOT_CONFIGURED`, `RETURN_ADDRESS_NOT_CONFIGURED` | Run setup again to repair settings or supply the missing printer or return address. |

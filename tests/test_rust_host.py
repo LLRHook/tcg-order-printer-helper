@@ -129,3 +129,32 @@ class RustHostTest(unittest.TestCase):
         result,out=self.run_host(framing.frames(self.message()).getvalue(),python=str(script))
         self.assertEqual((result.returncode,out),(1,[{'ok':False,'error':'LOCAL_PRINT_HELPER_ERROR'}]))
         self.assertNotIn('synthetic private detail',json.dumps(out)+result.stderr.decode())
+
+    def forged_worker(self,patch,ping=False):
+        script=self.root/'malformed-worker'
+        script.write_text('#!'+sys.executable+'\nimport json,struct,sys\n'
+                          'n=struct.unpack("=I",sys.stdin.buffer.read(4))[0]; message=json.loads(sys.stdin.buffer.read(n))\n'
+                          +('reply={"ok":True,"state":"ready","protocolVersion":2,"printer":"Label"}\n' if ping else
+                            'reply={"ok":True,"state":"completed","orderId":message["orderId"],"requestId":message["requestId"],"job":"Label-7","pages":2}\n')
+                          +f'reply.update({patch!r})\n'
+                          'raw=json.dumps(reply).encode(); sys.stdout.buffer.write(struct.pack("=I",len(raw))+raw); sys.stdout.buffer.flush()\n')
+        script.chmod(0o700)
+        message={'command':'ping'} if ping else self.message()
+        return self.run_host(framing.frames(message).getvalue(),python=str(script))
+
+    def test_malformed_success_metadata_and_uncertainty_fail_closed(self):
+        for patch in ({'error':'PREVIOUS_SUBMISSION_NEEDS_QUEUE_CHECK'},
+                      {'error':None},{'sheets':{'privatePath':'/synthetic/private/slip.pdf'}},
+                      {'reusedRequest':{'retrySafe':True}}):
+            with self.subTest(patch=patch):
+                result,out=self.forged_worker(patch)
+                self.assertEqual((result.returncode,out),(1,[{'ok':False,'error':'LOCAL_PRINT_HELPER_ERROR'}]))
+                self.assertNotIn('/synthetic/private',json.dumps(out)+result.stderr.decode())
+
+    def test_malformed_ping_metadata_cannot_leak_through_native_reply(self):
+        for patch in ({'helperVersion':{'privatePath':'/synthetic/private/runtime'}},
+                      {'clickIdempotency':[]},{'printer':'/synthetic/private/printer'}):
+            with self.subTest(patch=patch):
+                result,out=self.forged_worker(patch,ping=True)
+                self.assertEqual((result.returncode,out),(1,[{'ok':False,'error':'LOCAL_PRINT_HELPER_ERROR'}]))
+                self.assertNotIn('/synthetic/private',json.dumps(out)+result.stderr.decode())
