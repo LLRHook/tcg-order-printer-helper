@@ -1,4 +1,4 @@
-import argparse, json, sys
+import argparse, json, os, sys
 from pathlib import Path
 from . import core, native_host, wizard
 
@@ -14,15 +14,26 @@ def main(argv=None):
     sub.add_parser('printers',help='List printers')
     p=sub.add_parser('uninstall',help='Unregister from browsers'); p.add_argument('--purge',action='store_true',help='Also delete settings, history and stored slips')
     p=sub.add_parser('host',help=argparse.SUPPRESS); p.add_argument('origin',nargs='?',default=''); p.add_argument('rest',nargs='*')
+    p=sub.add_parser('worker',help=argparse.SUPPRESS); p.add_argument('origin'); p.add_argument('rest',nargs='*')
     args=parser.parse_args(argv)
     if args.command=='host':
-        return native_host.serve(args.origin,state=args.state)
+        binary=wizard.native_binary(args.state)
+        try: os.execv(str(binary),[str(binary),'--state',str(args.state),'--python',sys.executable,args.origin,*args.rest])
+        except OSError:
+            print('Rust native host unavailable. Run ./install.sh to build and install it again.',file=sys.stderr)
+            return 1
+    if args.command=='worker':
+        return native_host.serve(args.origin,state=args.state,handler=native_host.handle_validated)
     if args.command=='setup':
-        wizard.run(args.state,args.printer,args.return_address,args.extension_id,not args.non_interactive,args.test_print)
+        try: wizard.run(args.state,args.printer,args.return_address,args.extension_id,not args.non_interactive,args.test_print)
+        except core.SetupRequired as error:
+            print(core.setup_help(str(error)),file=sys.stderr); return 1
     elif args.command=='doctor':
         return 0 if wizard.doctor(args.state) else 1
     elif args.command=='printers':
-        print(json.dumps(core.list_printers(),indent=2))
+        try: print(json.dumps(core.list_printers(),indent=2))
+        except core.SetupRequired as error:
+            print(core.setup_help(str(error)),file=sys.stderr); return 1
     elif args.command=='uninstall':
         print('Unregistered from: '+(', '.join(wizard.unregister()) or 'none'))
         if args.purge:

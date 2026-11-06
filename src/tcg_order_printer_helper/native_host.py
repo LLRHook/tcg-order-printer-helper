@@ -1,5 +1,6 @@
 """Browser stdio native host; accepts only official PDF bytes from allowed extensions."""
 import base64, contextlib, hashlib, json, os, re, struct, sys, time, uuid
+from pdfplumber.utils.exceptions import PdfminerException
 from . import __version__, core
 
 HOST_NAME='io.github.llrhook.tcg_order_printer'
@@ -31,6 +32,8 @@ def handle(message,state=core.DEFAULT_STATE):
     if command!='print': raise Rejected('UNSUPPORTED_COMMAND')
     oid=message.get('orderId','');token=message.get('requestId','')
     if not isinstance(oid,str) or not ORDER.fullmatch(oid) or not isinstance(token,str) or not TOKEN.fullmatch(token): raise Rejected('INVALID_ORDER_REQUEST')
+    try: token=str(uuid.UUID(token))
+    except ValueError: raise Rejected('INVALID_ORDER_REQUEST')
     # No path is accepted for live printing. Byte transport avoids Downloads
     # filesystem permissions and arbitrary local-file access entirely.
     data=message.get('pdfBase64')
@@ -38,7 +41,21 @@ def handle(message,state=core.DEFAULT_STATE):
     try: raw=base64.b64decode(data,validate=True)
     except ValueError: raise Rejected('INVALID_PDF_ENCODING')
     if not raw.startswith(b'%PDF-') or len(raw)>MAX_PDF or b'%%EOF' not in raw[-1024:]: raise Rejected('INVALID_OR_INCOMPLETE_PDF')
-    token=str(uuid.UUID(token))
+    return print_pdf(raw,oid,token,conf,state)
+
+def handle_validated(message,state=core.DEFAULT_STATE):
+    """Private Rust-worker boundary. Browser envelope validation lives in Rust.
+
+    Keep the legacy handle/serve functions for compatibility regression tests;
+    the installed browser launcher and CLI host both enter the Rust binary.
+    """
+    conf=core.load_config(state)
+    if message['command']=='ping':
+        if not core.printer_ready(conf['printer']): raise Rejected('PRINTER_QUEUE_UNAVAILABLE')
+        return {'ok':True,'state':'ready','printer':conf['printer'],'helperVersion':__version__,'protocolVersion':PROTOCOL_VERSION,'clickIdempotency':'request-id'}
+    return print_pdf(base64.b64decode(message['pdfBase64'],validate=True),message['orderId'],message['requestId'],conf,state)
+
+def print_pdf(raw,oid,token,conf,state):
     sha=hashlib.sha256(raw).hexdigest()
     core.prune(state,conf['retention_days'])
     incoming=state/'inputs';incoming.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -52,7 +69,7 @@ def handle(message,state=core.DEFAULT_STATE):
         finally:
             if temporary.exists():temporary.unlink()
     try: groups=core.parse(source)
-    except ValueError: raise Rejected('UNSUPPORTED_PACKING_SLIP')
+    except (ValueError,PdfminerException): raise Rejected('UNSUPPORTED_PACKING_SLIP')
     if [g['id'] for g in groups]!=[oid]: raise Rejected('PDF_ORDER_MISMATCH')
     pages=sum(len(g['pages'])+1 for g in groups)
     output=state/'labels'/f'{oid}-{sha[:16]}-{token[:8]}.pdf'
@@ -86,10 +103,12 @@ def origin_allowed(origin,state):
     match=EXTENSION_ORIGIN.fullmatch(origin or '')
     if not match: return False
     try: conf=json.loads((state/'config.json').read_text())
-    except (FileNotFoundError,ValueError): return False
-    return match.group(1) in conf.get('extension_ids',[])
+    except (OSError,ValueError): return False
+    if not isinstance(conf,dict): return False
+    ids=conf.get('extension_ids')
+    return isinstance(ids,list) and match.group(1) in ids
 
-def serve(origin,stdin=None,stdout=None,state=core.DEFAULT_STATE):
+def serve(origin,stdin=None,stdout=None,state=core.DEFAULT_STATE,handler=handle):
     inp=stdin or sys.stdin.buffer;out=stdout or sys.stdout.buffer
     if not origin_allowed(origin,state):
         return 2
@@ -97,13 +116,14 @@ def serve(origin,stdin=None,stdout=None,state=core.DEFAULT_STATE):
         try:
             header=inp.read(4)
             if not header:return 0
-            if len(header)!=4:raise EOFError
+            header+=read_exact(inp,4-len(header))
             length=struct.unpack('=I',header)[0]
             if not 0<length<=MAX_MESSAGE:raise Rejected('MESSAGE_TOO_LARGE')
-            message=json.loads(read_exact(inp,length).decode('utf-8'))
-            result=handle(message,state)
+            try: message=json.loads(read_exact(inp,length).decode('utf-8'))
+            except (UnicodeDecodeError,json.JSONDecodeError): raise Rejected('INVALID_MESSAGE')
+            result=handler(message,state)
         except EOFError:return 1
-        except Rejected as error:result={'ok':False,'error':str(error)}
+        except (Rejected,core.SetupRequired,core.PrintGuardError) as error:result={'ok':False,'error':str(error)}
         except Exception as error:
             # Private addresses, file contents, and exception tracebacks never
             # enter protocol responses or persistent logs.

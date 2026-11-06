@@ -1,13 +1,15 @@
 """Native TCGplayer packing slip + matched address label, submitted to CUPS."""
-import collections, contextlib, datetime, hashlib, http.client, io, json, os, re, socket, sqlite3, struct, subprocess, time, uuid
+import collections, contextlib, datetime, hashlib, http.client, io, json, os, re, socket, sqlite3, struct, subprocess, tempfile, time, uuid
 from pathlib import Path
 import pdfplumber
+from pdfplumber.utils.exceptions import PdfminerException
 from pypdf import PdfReader, PdfWriter, Transformation
 from reportlab.pdfgen import canvas
 from reportlab.pdfbase.pdfmetrics import stringWidth
 
 DEFAULT_STATE = Path.home() / 'Library/Application Support/TCGOrderPrinter'
-ORDER = re.compile(r'Order\s*Number\s*:\s*([A-Z0-9]{8}-[A-Z0-9]{6}-[A-Z0-9]{5})', re.I)
+ORDER_FIELD = re.compile(r'Order\s*Number\s*:\s*(\S*)', re.I)
+ORDER_ID = re.compile(r'[A-Z0-9]{8}-[A-Z0-9]{6}-[A-Z0-9]{5}', re.I | re.ASCII)
 PAGINATION = re.compile(r'Page\s*(\d+)\s*of\s*(\d+)', re.I)
 CITY = re.compile(r'^.+,\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?$')
 # 4x6 in label media, in PDF points.
@@ -17,6 +19,16 @@ DEFAULT_RETENTION_DAYS = 7
 
 class SetupRequired(RuntimeError): pass
 class PrintGuardError(ValueError): pass
+
+SETUP_HELP = {
+    'SETUP_REQUIRED':'Run setup again to repair the helper settings.',
+    'PRINTER_NOT_CONFIGURED':'Run setup and choose your label printer.',
+    'RETURN_ADDRESS_NOT_CONFIGURED':'Run setup and enter a return address with 2-4 lines.',
+    'PRINTER_QUEUE_UNAVAILABLE':'Open System Settings > Printers & Scanners, add or resume your label printer, then run setup again.',
+}
+
+def setup_help(code):
+    return SETUP_HELP.get(code,'Run setup again to repair the helper settings.')
 
 def log(event, **fields):
     print(json.dumps(dict(time=datetime.datetime.now().isoformat(timespec='seconds'), event=event, **fields)), flush=True)
@@ -70,7 +82,7 @@ def address(page):
     result = lines[:city+1]
     if len(lines)>city+1 and lines[city+1].upper() in {'UNITED STATES','UNITED STATES OF AMERICA','USA','US'}:
         result.append(lines[city+1])
-    if any(ORDER.search(s) or 'Quantity' in s or 'Shipping Method' in s for s in result):
+    if any(ORDER_FIELD.search(s) or 'Quantity' in s or 'Shipping Method' in s for s in result):
         raise ValueError('Address block contains non-address text')
     return result
 
@@ -83,10 +95,15 @@ def parse(path):
     with pdfplumber.open(path) as pdf:
         for index,page in enumerate(pdf.pages):
             text = page.extract_text(x_tolerance=.5) or ''
-            ids = set(ORDER.findall(text))
+            # Capture every field before validation: a malformed header must not
+            # disappear just because another field contains a valid order ID.
+            fields = ORDER_FIELD.findall(text)
+            if any(not ORDER_ID.fullmatch(value) for value in fields):
+                raise ValueError(f'Page {index+1} does not identify exactly one order')
+            ids = {value.upper() for value in fields}
             if len(ids)!=1:
                 raise ValueError(f'Page {index+1} does not identify exactly one order')
-            oid = ids.pop().upper()
+            oid = ids.pop()
             pg = PAGINATION.findall(text)
             if len(pg)!=1:
                 raise ValueError(f'Page {index+1} does not identify its native page count')
@@ -101,7 +118,8 @@ def parse(path):
         for g in groups.values():
             nums = g['pagination']
             total = nums[0][1]
-            if nums != [(n,total) for n in range(1,total+1)] or g['address'] is None:
+            # Bound work by the pages actually present, not an untrusted count.
+            if len(nums)!=total or nums != [(n,total) for n in range(1,total+1)] or g['address'] is None:
                 raise ValueError('Missing, repeated or out-of-order native continuation page')
     return list(groups.values())
 
@@ -117,7 +135,8 @@ def label(lines, return_lines, oid):
     c.setLineWidth(.5); c.rect(350,217,64,53)
     c.setFont('Helvetica',8); c.drawCentredString(382,241,'AFFIX STAMP')
     size=20
-    while max(stringWidth(s,'Helvetica-Bold' if i==0 else 'Helvetica',size) for i,s in enumerate(lines))>388 and size>11:
+    while size>11 and (153-size*1.25*len(lines)<22 or
+                      max(stringWidth(s,'Helvetica-Bold' if i==0 else 'Helvetica',size) for i,s in enumerate(lines))>388):
         size-=.5
     if max(stringWidth(s,'Helvetica-Bold' if i==0 else 'Helvetica',size) for i,s in enumerate(lines))>388:
         raise ValueError('Address exceeds printable label width')
@@ -131,34 +150,47 @@ def label(lines, return_lines, oid):
     return PdfReader(stream).pages[0]
 
 def build(source, output, groups, config):
-    reader=PdfReader(source); writer=PdfWriter()
-    for g in groups:
-        for index in g['pages']:
-            p=reader.pages[index]
-            if p.rotation: p.transfer_rotation_to_content()
-            w,h=float(p.mediabox.width),float(p.mediabox.height)
-            scale=min((LABEL_W-6)/w,(LABEL_H-6)/h)
-            x,y=(LABEL_W-w*scale)/2,(LABEL_H-h*scale)/2
-            blank=writer.add_blank_page(width=LABEL_W,height=LABEL_H)
-            blank.merge_transformed_page(p,Transformation().scale(scale).translate(x,y))
-        writer.add_page(label(g['address'], config['return_address'],g['id']))
-    output=Path(output); output.parent.mkdir(parents=True,exist_ok=True)
-    temp=output.with_suffix('.tmp')
-    with open(temp,'wb') as stream: writer.write(stream)
-    os.replace(temp,output)
-    os.chmod(output,0o600)
+    with PdfReader(source) as reader, PdfWriter() as writer:
+        for g in groups:
+            for index in g['pages']:
+                p=reader.pages[index]
+                if p.rotation: p.transfer_rotation_to_content()
+                w,h=float(p.mediabox.width),float(p.mediabox.height)
+                scale=min((LABEL_W-6)/w,(LABEL_H-6)/h)
+                x,y=(LABEL_W-w*scale)/2,(LABEL_H-h*scale)/2
+                blank=writer.add_blank_page(width=LABEL_W,height=LABEL_H)
+                blank.merge_transformed_page(p,Transformation().scale(scale).translate(x,y))
+            writer.add_page(label(g['address'], config['return_address'],g['id']))
+        output=Path(output); output.parent.mkdir(parents=True,exist_ok=True)
+        # Keep buyer addresses private before the final atomic rename too.
+        fd,name=tempfile.mkstemp(prefix=f'.{output.name}-',suffix='.tmp',dir=output.parent)
+        temp=Path(name)
+        try:
+            with os.fdopen(fd,'wb') as stream:
+                os.fchmod(stream.fileno(),0o600)
+                writer.write(stream)
+            os.replace(temp,output)
+        finally:
+            temp.unlink(missing_ok=True)
     return output
 
 def validate_config(conf):
+    if not isinstance(conf,dict): raise SetupRequired('SETUP_REQUIRED')
     if not isinstance(conf.get('printer'),str) or not conf['printer']: raise SetupRequired('PRINTER_NOT_CONFIGURED')
     lines=conf.get('return_address')
     if not isinstance(lines,list) or not 2<=len(lines)<=4 or not all(isinstance(s,str) and s.strip() for s in lines):
         raise SetupRequired('RETURN_ADDRESS_NOT_CONFIGURED')
+    options=conf.get('lp_options',DEFAULT_LP_OPTIONS)
+    days=conf.get('retention_days',DEFAULT_RETENTION_DAYS)
+    if not isinstance(options,list) or not all(isinstance(s,str) and s.strip() for s in options):
+        raise SetupRequired('SETUP_REQUIRED')
+    if type(days) is not int or days<0: raise SetupRequired('SETUP_REQUIRED')
     return conf
 
 def load_config(state):
     try: conf=json.loads((state/'config.json').read_text())
-    except FileNotFoundError: raise SetupRequired('SETUP_REQUIRED')
+    except (OSError,ValueError): raise SetupRequired('SETUP_REQUIRED') from None
+    validate_config(conf)
     conf.setdefault('lp_options',DEFAULT_LP_OPTIONS)
     conf.setdefault('retention_days',DEFAULT_RETENTION_DAYS)
     return validate_config(conf)
@@ -219,17 +251,21 @@ def process(source,state,output,expect,request_id):
     except (ValueError,TypeError,AttributeError): raise PrintGuardError('INVALID_PRINT_REQUEST')
     with locked(state), connection(state) as db:
         conf=load_config(state)
-        groups=parse(source)
+        try: groups=parse(source)
+        except (ValueError,PdfminerException): raise PrintGuardError('UNSUPPORTED_PACKING_SLIP') from None
         if not expect or [g['id'] for g in groups]!=[expect.upper()]:
             raise PrintGuardError('PDF_ORDER_MISMATCH')
         oid=groups[0]['id']
-        existing=db.execute('select order_id from print_requests where request_id=?',(request_id,)).fetchone()
+        existing=db.execute('select order_id,hash from print_requests where request_id=?',(request_id,)).fetchone()
         if existing:
             if existing[0]!=oid: raise PrintGuardError('REQUEST_ID_ORDER_MISMATCH')
+            if existing[1]!=sha: raise PrintGuardError('REQUEST_ID_PDF_MISMATCH')
             log('request_replay_skipped',request_id=request_id[:8]);return None
         require_finished_prior_jobs(db,oid)
+        if not printer_ready(conf['printer']): raise PrintGuardError('PRINTER_QUEUE_UNAVAILABLE')
         out=Path(output)
-        build(source,out,groups,conf)
+        try: build(source,out,groups,conf)
+        except ValueError: raise PrintGuardError('UNSUPPORTED_PACKING_SLIP') from None
         now=datetime.datetime.now().isoformat(timespec='seconds')
         # Archive the prior known job before replacing the latest-order row.
         old=db.execute('select state,hash,job,output from orders where id=?',(oid,)).fetchone()
@@ -251,21 +287,36 @@ def process(source,state,output,expect,request_id):
             db.execute('update orders set state=? where id=?',('uncertain',oid))
             db.execute('update print_requests set state=? where request_id=?',('uncertain',request_id))
             db.commit(); log('submission_uncertain',source_hash=sha[:16])
-            raise
+            # LP may have accepted the job before the failure. Preserve the
+            # durable uncertain state and tell the caller to inspect the queue.
+            raise PrintGuardError('PREVIOUS_SUBMISSION_NEEDS_QUEUE_CHECK') from None
 
 def list_printers():
     """CUPS queues as [{name, default, label_4x6}]."""
-    out=subprocess.run(['/usr/bin/lpstat','-p','-d'],capture_output=True,text=True,timeout=10).stdout
+    try:
+        result=subprocess.run(['/usr/bin/lpstat','-p','-d'],capture_output=True,text=True,timeout=10,
+                              env={**os.environ,'LC_ALL':'C'})
+    except (OSError,subprocess.TimeoutExpired): raise SetupRequired('PRINTER_QUEUE_UNAVAILABLE') from None
+    # A missing default may give lpstat a nonzero status even with valid queues.
+    out=result.stdout
+    if result.returncode and not any(line.startswith('printer ') for line in out.splitlines()):
+        raise SetupRequired('PRINTER_QUEUE_UNAVAILABLE')
     default=next((line.split(':',1)[1].strip() for line in out.splitlines() if line.startswith('system default destination:')),None)
     names=[line.split()[1] for line in out.splitlines() if line.startswith('printer ')]
     printers=[]
     for name in names:
-        opts=subprocess.run(['/usr/bin/lpoptions','-p',name,'-l'],capture_output=True,text=True,timeout=10).stdout
+        try:
+            opts=subprocess.run(['/usr/bin/lpoptions','-p',name,'-l'],capture_output=True,text=True,timeout=10).stdout
+        except (OSError,subprocess.TimeoutExpired): raise SetupRequired('PRINTER_QUEUE_UNAVAILABLE') from None
         printers.append(dict(name=name,default=name==default,label_4x6='w288h432' in opts))
     return printers
 
 def printer_ready(name):
-    return subprocess.run(['/usr/bin/lpstat','-p',name],capture_output=True,text=True,timeout=10).returncode==0
+    try:
+        result=subprocess.run(['/usr/bin/lpstat','-p',name],capture_output=True,text=True,timeout=10,
+                              env={**os.environ,'LC_ALL':'C'})
+    except (OSError,subprocess.TimeoutExpired): return False
+    return result.returncode==0 and bool(re.search(r'^printer '+re.escape(name)+r' (?:is idle\b|now printing\b)',result.stdout,re.M))
 
 def job_status(job):
     # Read-only IPP query distinguishes a genuinely completed job from
