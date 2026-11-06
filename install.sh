@@ -7,14 +7,32 @@ STATE="$HOME/Library/Application Support/TCGOrderPrinter"
 
 if [[ "$(uname)" != Darwin ]]; then echo "The helper currently supports macOS only." >&2; exit 1; fi
 
-# Prefer interpreters that survive package-manager upgrades; need 3.10+.
+# Keep a working installed runtime on upgrades. Clearing it first would break
+# the registered host if a later dependency download or installation failed.
 PY=""
-for candidate in /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
-                 /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
-  if [[ -x "$candidate" ]] && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
-    PY="$candidate"; break
+if [[ -e "$STATE/runtime" ]]; then
+  if [[ -x "$STATE/runtime/bin/python" ]] && "$STATE/runtime/bin/python" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+    PY="$STATE/runtime/bin/python"
+  else
+    echo "The existing helper runtime cannot start. Repair its Python installation, then run this again. Settings and print history were kept." >&2
+    exit 1
   fi
-done
+elif [[ -n "${PYTHON:-}" ]]; then
+  if [[ -x "$PYTHON" ]] && "$PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+    PY="$PYTHON"
+  else
+    echo "PYTHON must name a working Python 3.10+ executable. Correct it and run this again." >&2
+    exit 1
+  fi
+else
+  # Prefer interpreters that survive package-manager upgrades; need 3.10+.
+  for candidate in /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
+                   /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+    if [[ -x "$candidate" ]] && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+      PY="$candidate"; break
+    fi
+  done
+fi
 if [[ -z "$PY" ]]; then
   echo "Python 3.10 or newer is required. Install it from https://www.python.org/downloads/macos/ and run this again." >&2
   exit 1
@@ -22,7 +40,9 @@ fi
 
 echo "Installing helper with $("$PY" --version) ..."
 mkdir -p "$STATE"; chmod 700 "$STATE"
-"$PY" -m venv --clear "$STATE/runtime"
-"$STATE/runtime/bin/python" -m pip install --quiet --upgrade pip
-"$STATE/runtime/bin/python" -m pip install --quiet .
+if [[ ! -e "$STATE/runtime" ]]; then "$PY" -m venv "$STATE/runtime"; fi
+if ! "$STATE/runtime/bin/python" -m pip install --quiet .; then
+  echo "Helper installation failed. Settings and print history were kept. Check the installation error above and run this again." >&2
+  exit 1
+fi
 exec "$STATE/runtime/bin/python" -m tcg_order_printer_helper setup "$@"

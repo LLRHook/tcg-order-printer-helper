@@ -18,11 +18,15 @@ def main(argv=None):
     if args.command=='host':
         return native_host.serve(args.origin,state=args.state)
     if args.command=='setup':
-        wizard.run(args.state,args.printer,args.return_address,args.extension_id,not args.non_interactive,args.test_print)
+        try: wizard.run(args.state,args.printer,args.return_address,args.extension_id,not args.non_interactive,args.test_print)
+        except core.SetupRequired as error:
+            print(core.setup_help(str(error)),file=sys.stderr); return 1
     elif args.command=='doctor':
         return 0 if wizard.doctor(args.state) else 1
     elif args.command=='printers':
-        print(json.dumps(core.list_printers(),indent=2))
+        try: print(json.dumps(core.list_printers(),indent=2))
+        except core.SetupRequired as error:
+            print(core.setup_help(str(error)),file=sys.stderr); return 1
     elif args.command=='uninstall':
         print('Unregistered from: '+(', '.join(wizard.unregister()) or 'none'))
         if args.purge:

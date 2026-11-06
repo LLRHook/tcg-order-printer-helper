@@ -156,6 +156,7 @@ class WizardTest(unittest.TestCase):
             state=Path(tmp)/'state'
             with mock.patch.object(wizard,'SUPPORT',support), \
                  mock.patch.object(core,'list_printers',return_value=[{'name':'Label','default':False,'label_4x6':True}]), \
+                 mock.patch.object(core,'printer_ready',return_value=True), \
                  mock.patch('builtins.print'):
                 wizard.run(state,'Label',['Shop','1 Main St'],[EXT],interactive=False)
             manifest=json.loads((support/'Google/Chrome/NativeMessagingHosts'/f'{native_host.HOST_NAME}.json').read_text())

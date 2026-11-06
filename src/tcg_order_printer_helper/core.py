@@ -2,6 +2,7 @@
 import collections, contextlib, datetime, hashlib, http.client, io, json, os, re, socket, sqlite3, struct, subprocess, tempfile, time, uuid
 from pathlib import Path
 import pdfplumber
+from pdfplumber.utils.exceptions import PdfminerException
 from pypdf import PdfReader, PdfWriter, Transformation
 from reportlab.pdfgen import canvas
 from reportlab.pdfbase.pdfmetrics import stringWidth
@@ -18,6 +19,16 @@ DEFAULT_RETENTION_DAYS = 7
 
 class SetupRequired(RuntimeError): pass
 class PrintGuardError(ValueError): pass
+
+SETUP_HELP = {
+    'SETUP_REQUIRED':'Run setup again to repair the helper settings.',
+    'PRINTER_NOT_CONFIGURED':'Run setup and choose your label printer.',
+    'RETURN_ADDRESS_NOT_CONFIGURED':'Run setup and enter a return address with 2-4 lines.',
+    'PRINTER_QUEUE_UNAVAILABLE':'Open System Settings > Printers & Scanners, add or resume your label printer, then run setup again.',
+}
+
+def setup_help(code):
+    return SETUP_HELP.get(code,'Run setup again to repair the helper settings.')
 
 def log(event, **fields):
     print(json.dumps(dict(time=datetime.datetime.now().isoformat(timespec='seconds'), event=event, **fields)), flush=True)
@@ -164,15 +175,22 @@ def build(source, output, groups, config):
     return output
 
 def validate_config(conf):
+    if not isinstance(conf,dict): raise SetupRequired('SETUP_REQUIRED')
     if not isinstance(conf.get('printer'),str) or not conf['printer']: raise SetupRequired('PRINTER_NOT_CONFIGURED')
     lines=conf.get('return_address')
     if not isinstance(lines,list) or not 2<=len(lines)<=4 or not all(isinstance(s,str) and s.strip() for s in lines):
         raise SetupRequired('RETURN_ADDRESS_NOT_CONFIGURED')
+    options=conf.get('lp_options',DEFAULT_LP_OPTIONS)
+    days=conf.get('retention_days',DEFAULT_RETENTION_DAYS)
+    if not isinstance(options,list) or not all(isinstance(s,str) and s.strip() for s in options):
+        raise SetupRequired('SETUP_REQUIRED')
+    if type(days) is not int or days<0: raise SetupRequired('SETUP_REQUIRED')
     return conf
 
 def load_config(state):
     try: conf=json.loads((state/'config.json').read_text())
-    except FileNotFoundError: raise SetupRequired('SETUP_REQUIRED')
+    except (OSError,ValueError): raise SetupRequired('SETUP_REQUIRED') from None
+    validate_config(conf)
     conf.setdefault('lp_options',DEFAULT_LP_OPTIONS)
     conf.setdefault('retention_days',DEFAULT_RETENTION_DAYS)
     return validate_config(conf)
@@ -233,17 +251,21 @@ def process(source,state,output,expect,request_id):
     except (ValueError,TypeError,AttributeError): raise PrintGuardError('INVALID_PRINT_REQUEST')
     with locked(state), connection(state) as db:
         conf=load_config(state)
-        groups=parse(source)
+        try: groups=parse(source)
+        except (ValueError,PdfminerException): raise PrintGuardError('UNSUPPORTED_PACKING_SLIP') from None
         if not expect or [g['id'] for g in groups]!=[expect.upper()]:
             raise PrintGuardError('PDF_ORDER_MISMATCH')
         oid=groups[0]['id']
-        existing=db.execute('select order_id from print_requests where request_id=?',(request_id,)).fetchone()
+        existing=db.execute('select order_id,hash from print_requests where request_id=?',(request_id,)).fetchone()
         if existing:
             if existing[0]!=oid: raise PrintGuardError('REQUEST_ID_ORDER_MISMATCH')
+            if existing[1]!=sha: raise PrintGuardError('REQUEST_ID_PDF_MISMATCH')
             log('request_replay_skipped',request_id=request_id[:8]);return None
         require_finished_prior_jobs(db,oid)
+        if not printer_ready(conf['printer']): raise PrintGuardError('PRINTER_QUEUE_UNAVAILABLE')
         out=Path(output)
-        build(source,out,groups,conf)
+        try: build(source,out,groups,conf)
+        except ValueError: raise PrintGuardError('UNSUPPORTED_PACKING_SLIP') from None
         now=datetime.datetime.now().isoformat(timespec='seconds')
         # Archive the prior known job before replacing the latest-order row.
         old=db.execute('select state,hash,job,output from orders where id=?',(oid,)).fetchone()
@@ -265,21 +287,36 @@ def process(source,state,output,expect,request_id):
             db.execute('update orders set state=? where id=?',('uncertain',oid))
             db.execute('update print_requests set state=? where request_id=?',('uncertain',request_id))
             db.commit(); log('submission_uncertain',source_hash=sha[:16])
-            raise
+            # LP may have accepted the job before the failure. Preserve the
+            # durable uncertain state and tell the caller to inspect the queue.
+            raise PrintGuardError('PREVIOUS_SUBMISSION_NEEDS_QUEUE_CHECK') from None
 
 def list_printers():
     """CUPS queues as [{name, default, label_4x6}]."""
-    out=subprocess.run(['/usr/bin/lpstat','-p','-d'],capture_output=True,text=True,timeout=10).stdout
+    try:
+        result=subprocess.run(['/usr/bin/lpstat','-p','-d'],capture_output=True,text=True,timeout=10,
+                              env={**os.environ,'LC_ALL':'C'})
+    except (OSError,subprocess.TimeoutExpired): raise SetupRequired('PRINTER_QUEUE_UNAVAILABLE') from None
+    # A missing default may give lpstat a nonzero status even with valid queues.
+    out=result.stdout
+    if result.returncode and not any(line.startswith('printer ') for line in out.splitlines()):
+        raise SetupRequired('PRINTER_QUEUE_UNAVAILABLE')
     default=next((line.split(':',1)[1].strip() for line in out.splitlines() if line.startswith('system default destination:')),None)
     names=[line.split()[1] for line in out.splitlines() if line.startswith('printer ')]
     printers=[]
     for name in names:
-        opts=subprocess.run(['/usr/bin/lpoptions','-p',name,'-l'],capture_output=True,text=True,timeout=10).stdout
+        try:
+            opts=subprocess.run(['/usr/bin/lpoptions','-p',name,'-l'],capture_output=True,text=True,timeout=10).stdout
+        except (OSError,subprocess.TimeoutExpired): raise SetupRequired('PRINTER_QUEUE_UNAVAILABLE') from None
         printers.append(dict(name=name,default=name==default,label_4x6='w288h432' in opts))
     return printers
 
 def printer_ready(name):
-    return subprocess.run(['/usr/bin/lpstat','-p',name],capture_output=True,text=True,timeout=10).returncode==0
+    try:
+        result=subprocess.run(['/usr/bin/lpstat','-p',name],capture_output=True,text=True,timeout=10,
+                              env={**os.environ,'LC_ALL':'C'})
+    except (OSError,subprocess.TimeoutExpired): return False
+    return result.returncode==0 and bool(re.search(r'^printer '+re.escape(name)+r' (?:is idle\b|now printing\b)',result.stdout,re.M))
 
 def job_status(job):
     # Read-only IPP query distinguishes a genuinely completed job from

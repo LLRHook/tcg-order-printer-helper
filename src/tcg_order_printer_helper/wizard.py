@@ -1,5 +1,5 @@
 """First-run setup: printer, return address, allowed extensions, browser registration."""
-import json, os, re, sys, tempfile
+import json, os, re, shlex, sys, tempfile
 from pathlib import Path
 from . import core
 from .native_host import HOST_NAME, EXTENSION_ORIGIN
@@ -31,7 +31,7 @@ def write_launcher(state):
     # interpreter so the host never depends on whatever python3 is on PATH.
     launcher=state/'bin'/'native-host'
     launcher.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-    launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m tcg_order_printer_helper host "$@"\n')
+    launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m tcg_order_printer_helper --state {shlex.quote(str(state))} host "$@"\n')
     os.chmod(launcher,0o700)
     return launcher
 
@@ -105,25 +105,41 @@ def ask_extension_ids(existing):
 def run(state,printer=None,return_address=None,extension_ids=None,interactive=True,do_test_print=False):
     try: existing=json.loads((state/'config.json').read_text())
     except (FileNotFoundError,ValueError): existing={}
+    if not isinstance(existing,dict): existing={}
+    # Setup is the recovery path for corrupt settings too. Keep usable values,
+    # but never let malformed saved fields crash the prompts or persist again.
+    saved_ids=existing.get('extension_ids')
+    if not isinstance(saved_ids,list): saved_ids=[]
+    saved_ids=[i for i in saved_ids if isinstance(i,str) and EXTENSION_ID.fullmatch(i)]
+    saved_address=existing.get('return_address')
+    if not isinstance(saved_address,list) or not 2<=len(saved_address)<=4 or not all(isinstance(s,str) and s.strip() for s in saved_address):
+        saved_address=None
+    options=existing.get('lp_options',core.DEFAULT_LP_OPTIONS)
+    if not isinstance(options,list) or not all(isinstance(s,str) and s.strip() for s in options): options=core.DEFAULT_LP_OPTIONS
+    days=existing.get('retention_days',core.DEFAULT_RETENTION_DAYS)
+    if type(days) is not int or days<0: days=core.DEFAULT_RETENTION_DAYS
     printers=core.list_printers()
     if interactive:
         print('TCG Order Printer setup')
         printer=printer or choose_printer(printers)['name']
-        return_address=return_address or ask_return_address(existing.get('return_address'))
-        extension_ids=ask_extension_ids(list(extension_ids or existing.get('extension_ids',[])))
+        return_address=return_address or ask_return_address(saved_address)
+        extension_ids=ask_extension_ids(list(extension_ids or saved_ids))
     else:
         printer=printer or existing.get('printer')
-        return_address=return_address or existing.get('return_address')
-        extension_ids=list(dict.fromkeys(list(extension_ids or existing.get('extension_ids',[]))+[DEV_EXTENSION_ID]))
-    if printer not in {p['name'] for p in printers}: raise SystemExit(f'Printer not found: {printer}')
-    if not all(EXTENSION_ID.fullmatch(i) for i in extension_ids): raise SystemExit('Invalid extension ID.')
+        return_address=return_address or saved_address
+        extension_ids=list(dict.fromkeys(list(extension_ids or saved_ids)+[DEV_EXTENSION_ID]))
+    if printer not in {p['name'] for p in printers}:
+        raise SystemExit('Printer not found. Add your label printer in System Settings > Printers & Scanners, then run setup again.')
+    if not core.printer_ready(printer): raise SystemExit(core.setup_help('PRINTER_QUEUE_UNAVAILABLE'))
+    if not all(isinstance(i,str) and EXTENSION_ID.fullmatch(i) for i in extension_ids): raise SystemExit('Invalid extension ID. Copy the 32-letter ID from the extension setup page.')
+    if not host_manifest_paths():
+        raise SystemExit('No supported browser profile found. Open Chrome, Edge, Brave, Arc, Vivaldi, Chromium or Helium once, quit it, then run setup again.')
     if not next(p for p in printers if p['name']==printer)['label_4x6']:
         print(f'Warning: {printer} does not list 4x6 (w288h432) media; labels may be scaled or cropped.')
     conf={**existing,'printer':printer,'return_address':return_address,'extension_ids':extension_ids,
-          'lp_options':existing.get('lp_options',core.DEFAULT_LP_OPTIONS),
-          'retention_days':existing.get('retention_days',core.DEFAULT_RETENTION_DAYS)}
+          'lp_options':options,'retention_days':days}
     try: core.save_config(state,conf)
-    except core.SetupRequired as error: raise SystemExit(f'Setup incomplete: {error}')
+    except core.SetupRequired as error: raise SystemExit(core.setup_help(str(error))) from None
     browsers=register(state,extension_ids)
     if not browsers: raise SystemExit('No supported browser found (Chrome, Edge, Brave, Arc, Vivaldi, Chromium, Helium).')
     print(f'\nSaved. Printer: {printer}. Registered with: {", ".join(browsers)}.')
@@ -137,17 +153,25 @@ def run(state,printer=None,return_address=None,extension_ids=None,interactive=Tr
 def doctor(state):
     checks=[]
     try: conf=core.load_config(state); checks.append(('config',True,str(state/'config.json')))
-    except core.SetupRequired as error: conf=None; checks.append(('config',False,str(error)))
+    except core.SetupRequired as error: conf=None; checks.append(('config',False,core.setup_help(str(error))))
     if conf:
-        checks.append(('printer',core.printer_ready(conf['printer']),conf['printer']))
+        ready=core.printer_ready(conf['printer'])
+        checks.append(('printer',ready,conf['printer'] if ready else core.setup_help('PRINTER_QUEUE_UNAVAILABLE')))
         launcher=state/'bin'/'native-host'
-        checks.append(('launcher',os.access(launcher,os.X_OK),str(launcher)))
-        for browser,path in host_manifest_paths().items():
+        executable=launcher.is_file() and os.access(launcher,os.X_OK)
+        checks.append(('launcher',executable,str(launcher) if executable else 'Run setup again to recreate the native host launcher.'))
+        paths=host_manifest_paths()
+        if not paths: checks.append(('browser',False,'Open a supported browser once, quit it, then run setup again.'))
+        for browser,path in paths.items():
             ok=False
             try:
                 manifest=json.loads(path.read_text())
-                ok=manifest['path']==str(launcher) and all(f'chrome-extension://{i}/' in manifest['allowed_origins'] for i in conf['extension_ids'])
-            except (FileNotFoundError,ValueError,KeyError): pass
-            checks.append((f'host:{browser}',ok,str(path)))
+                ids=conf.get('extension_ids')
+                ok=(isinstance(manifest,dict) and manifest.get('name')==HOST_NAME and manifest.get('type')=='stdio'
+                    and manifest.get('path')==str(launcher) and isinstance(ids,list) and bool(ids)
+                    and isinstance(manifest.get('allowed_origins'),list)
+                    and all(isinstance(i,str) and EXTENSION_ID.fullmatch(i) and f'chrome-extension://{i}/' in manifest['allowed_origins'] for i in ids))
+            except (OSError,ValueError): pass
+            checks.append((f'host:{browser}',ok,str(path) if ok else 'Run setup again to repair browser registration, then restart the browser.'))
     for name,ok,detail in checks: print(f'{"OK " if ok else "BAD"} {name:24} {detail}')
     return all(ok for _,ok,_ in checks)

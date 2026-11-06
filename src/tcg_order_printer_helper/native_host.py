@@ -88,8 +88,10 @@ def origin_allowed(origin,state):
     match=EXTENSION_ORIGIN.fullmatch(origin or '')
     if not match: return False
     try: conf=json.loads((state/'config.json').read_text())
-    except (FileNotFoundError,ValueError): return False
-    return match.group(1) in conf.get('extension_ids',[])
+    except (OSError,ValueError): return False
+    if not isinstance(conf,dict): return False
+    ids=conf.get('extension_ids')
+    return isinstance(ids,list) and match.group(1) in ids
 
 def serve(origin,stdin=None,stdout=None,state=core.DEFAULT_STATE):
     inp=stdin or sys.stdin.buffer;out=stdout or sys.stdout.buffer
@@ -106,7 +108,7 @@ def serve(origin,stdin=None,stdout=None,state=core.DEFAULT_STATE):
             except (UnicodeDecodeError,json.JSONDecodeError): raise Rejected('INVALID_MESSAGE')
             result=handle(message,state)
         except EOFError:return 1
-        except Rejected as error:result={'ok':False,'error':str(error)}
+        except (Rejected,core.SetupRequired,core.PrintGuardError) as error:result={'ok':False,'error':str(error)}
         except Exception as error:
             # Private addresses, file contents, and exception tracebacks never
             # enter protocol responses or persistent logs.
