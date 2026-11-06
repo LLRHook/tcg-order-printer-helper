@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest import mock
 from tcg_order_printer_helper import core, native_host, wizard
 from tcg_order_printer_helper.__main__ import main
+import safe_cups
 
 PRINTERS=[{'name':'Label','default':True,'label_4x6':True}]
 ADDRESS=['Example Shop','1 Example St','Sampleville, VA 20000']
@@ -13,6 +14,7 @@ class SetupTest(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.state=Path(self.tmp.name)/'state'
+        safe_cups.install_host(self.state)
         self.support=Path(self.tmp.name)/'support'
         self.chrome=self.support/'Google/Chrome'; self.chrome.mkdir(parents=True)
         stack=contextlib.ExitStack(); self.addCleanup(stack.close)
@@ -38,6 +40,11 @@ class SetupTest(unittest.TestCase):
         self.assertIn('browser',self.output.getvalue().lower())
         self.assertIn('setup',self.output.getvalue().lower())
 
+    def test_doctor_reports_a_missing_rust_host_with_an_install_fix(self):
+        self.setup(); wizard.native_binary(self.state).unlink()
+        self.assertFalse(wizard.doctor(self.state))
+        self.assertIn('Run ./install.sh',self.output.getvalue())
+
     def test_doctor_validates_native_manifest_identity_and_shape(self):
         self.setup()
         manifest=next(iter(wizard.host_manifest_paths().values()))
@@ -51,7 +58,7 @@ class SetupTest(unittest.TestCase):
         self.assertIn('setup',self.output.getvalue().lower())
 
     def test_corrupt_config_reports_setup_without_traceback(self):
-        self.state.mkdir()
+        self.state.mkdir(exist_ok=True)
         for text in ('{','[]','null','"private detail"'):
             with self.subTest(text=text):
                 (self.state/'config.json').write_text(text)
@@ -93,11 +100,11 @@ class SetupTest(unittest.TestCase):
         with mock.patch.object(wizard.sys,'executable',interpreter):
             launcher=wizard.write_launcher(self.state)
         command=shlex.split(launcher.read_text().splitlines()[1])
-        self.assertEqual(command,['exec',interpreter,'-m','tcg_order_printer_helper',
-                                  '--state',str(self.state),'host','$@'])
+        self.assertEqual(command,['exec',str(wizard.native_binary(self.state)),
+                                  '--state',str(self.state),'--python',interpreter,'$@'])
 
     def test_setup_repairs_malformed_saved_fields(self):
-        self.state.mkdir()
+        self.state.mkdir(exist_ok=True)
         (self.state/'config.json').write_text(json.dumps({'extension_ids':None,
             'return_address':42,'lp_options':'bad','retention_days':'bad'}))
         with mock.patch('builtins.input',side_effect=['Example Shop','1 Example St','','','']):

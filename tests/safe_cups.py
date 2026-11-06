@@ -7,6 +7,8 @@ def safe_run(args,*positional,**kwargs):
         with open(os.environ['TCG_TEST_CUPS_LOG'],'a') as stream:
             stream.write(json.dumps(list(args))+'\\n')
         if command=='/usr/bin/lp':
+            if os.environ.get('TCG_TEST_QUEUE_MODE')=='crash-after-submit':
+                os._exit(1)
             if os.environ.get('TCG_TEST_QUEUE_MODE')=='uncertain':
                 raise subprocess.TimeoutExpired(command,45,stderr='synthetic private detail')
             return subprocess.CompletedProcess(args,0,'request id is Label-7 (2 file(s))\\n','')
@@ -32,3 +34,16 @@ def prepare(home,shim):
     (home/'Library/Application Support/Google/Chrome').mkdir(parents=True)
     shim.mkdir()
     (shim/'sitecustomize.py').write_text(SITE_CUSTOMIZE)
+
+
+def install_host(state):
+    """Use a prebuilt host; tests never trigger compilation or a download."""
+    import os, shutil
+    from pathlib import Path
+    source=Path(os.environ.get('TCG_TEST_RUST_HOST',str(Path(__file__).resolve().parents[1]/'target/debug/tcg-order-printer-host')))
+    if not source.is_file():
+        raise RuntimeError('Build the Rust host first and set TCG_TEST_RUST_HOST to its absolute path.')
+    target=state/'bin'/'tcg-order-printer-host'
+    target.parent.mkdir(parents=True,exist_ok=True)
+    shutil.copy2(source,target); target.chmod(0o700)
+    return target

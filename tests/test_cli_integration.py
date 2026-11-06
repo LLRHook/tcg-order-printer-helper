@@ -17,6 +17,7 @@ class CliIntegrationTest(unittest.TestCase):
         self.shim=Path(self.tmp.name)/'shim'
         safe_cups.prepare(self.home,self.shim)
         self.state=self.home/'Library/Application Support/TCGOrderPrinter'
+        safe_cups.install_host(self.state)
         self.cups_log=Path(self.tmp.name)/'cups.jsonl'
         self.env={**os.environ,'HOME':str(self.home),'TCG_TEST_CUPS_LOG':str(self.cups_log),
                   'PYTHONPATH':os.pathsep.join([str(self.shim),str(REPO/'src')])}
@@ -65,6 +66,7 @@ class CliIntegrationTest(unittest.TestCase):
         reply=framing.replies(io.BytesIO(result.stdout))[0]
         self.assertEqual((reply['ok'],reply['protocolVersion'],native_host.HOST_NAME),
                          (True,2,'io.github.llrhook.tcg_order_printer'))
+        self.assertEqual(reply['nativeHost'],'rust')
         self.assertEqual(self.submissions(),[])
 
     def test_framed_identity_refusals_and_exact_replay_submit_only_once(self):

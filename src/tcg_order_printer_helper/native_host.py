@@ -41,6 +41,21 @@ def handle(message,state=core.DEFAULT_STATE):
     try: raw=base64.b64decode(data,validate=True)
     except ValueError: raise Rejected('INVALID_PDF_ENCODING')
     if not raw.startswith(b'%PDF-') or len(raw)>MAX_PDF or b'%%EOF' not in raw[-1024:]: raise Rejected('INVALID_OR_INCOMPLETE_PDF')
+    return print_pdf(raw,oid,token,conf,state)
+
+def handle_validated(message,state=core.DEFAULT_STATE):
+    """Private Rust-worker boundary. Browser envelope validation lives in Rust.
+
+    Keep the legacy handle/serve functions for compatibility regression tests;
+    the installed browser launcher and CLI host both enter the Rust binary.
+    """
+    conf=core.load_config(state)
+    if message['command']=='ping':
+        if not core.printer_ready(conf['printer']): raise Rejected('PRINTER_QUEUE_UNAVAILABLE')
+        return {'ok':True,'state':'ready','printer':conf['printer'],'helperVersion':__version__,'protocolVersion':PROTOCOL_VERSION,'clickIdempotency':'request-id'}
+    return print_pdf(base64.b64decode(message['pdfBase64'],validate=True),message['orderId'],message['requestId'],conf,state)
+
+def print_pdf(raw,oid,token,conf,state):
     sha=hashlib.sha256(raw).hexdigest()
     core.prune(state,conf['retention_days'])
     incoming=state/'inputs';incoming.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -93,7 +108,7 @@ def origin_allowed(origin,state):
     ids=conf.get('extension_ids')
     return isinstance(ids,list) and match.group(1) in ids
 
-def serve(origin,stdin=None,stdout=None,state=core.DEFAULT_STATE):
+def serve(origin,stdin=None,stdout=None,state=core.DEFAULT_STATE,handler=handle):
     inp=stdin or sys.stdin.buffer;out=stdout or sys.stdout.buffer
     if not origin_allowed(origin,state):
         return 2
@@ -106,7 +121,7 @@ def serve(origin,stdin=None,stdout=None,state=core.DEFAULT_STATE):
             if not 0<length<=MAX_MESSAGE:raise Rejected('MESSAGE_TOO_LARGE')
             try: message=json.loads(read_exact(inp,length).decode('utf-8'))
             except (UnicodeDecodeError,json.JSONDecodeError): raise Rejected('INVALID_MESSAGE')
-            result=handle(message,state)
+            result=handler(message,state)
         except EOFError:return 1
         except (Rejected,core.SetupRequired,core.PrintGuardError) as error:result={'ok':False,'error':str(error)}
         except Exception as error:

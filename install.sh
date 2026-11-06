@@ -38,6 +38,16 @@ if [[ -z "$PY" ]]; then
   exit 1
 fi
 
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "Rust is required to build the native host. Install Rust from https://rustup.rs/ and run this again. Existing settings and print history were kept." >&2
+  exit 1
+fi
+NATIVE_TARGET="${CARGO_TARGET_DIR:-$PWD/target}"
+if ! cargo build --target-dir "$NATIVE_TARGET" --release --locked --bin tcg-order-printer-host; then
+  echo "Rust native host build failed. Check the error above and run this again. Existing helper files, settings and print history were kept." >&2
+  exit 1
+fi
+
 echo "Installing helper with $("$PY" --version) ..."
 mkdir -p "$STATE"; chmod 700 "$STATE"
 if [[ ! -e "$STATE/runtime" ]]; then "$PY" -m venv "$STATE/runtime"; fi
@@ -45,4 +55,10 @@ if ! "$STATE/runtime/bin/python" -m pip install --quiet .; then
   echo "Helper installation failed. Settings and print history were kept. Check the installation error above and run this again." >&2
   exit 1
 fi
+mkdir -p "$STATE/bin"; chmod 700 "$STATE/bin"
+NATIVE_TEMP="$(mktemp "$STATE/bin/.tcg-order-printer-host.XXXXXX")"
+trap 'rm -f "$NATIVE_TEMP"' EXIT
+cp "$NATIVE_TARGET/release/tcg-order-printer-host" "$NATIVE_TEMP"
+chmod 700 "$NATIVE_TEMP"
+mv -f "$NATIVE_TEMP" "$STATE/bin/tcg-order-printer-host"
 exec "$STATE/runtime/bin/python" -m tcg_order_printer_helper setup "$@"

@@ -1,7 +1,7 @@
 """First-run setup: printer, return address, allowed extensions, browser registration."""
-import json, os, re, shlex, sys, tempfile
+import json, os, re, shlex, subprocess, sys, tempfile
 from pathlib import Path
-from . import core
+from . import __version__, core
 from .native_host import HOST_NAME, EXTENSION_ORIGIN
 
 # ID of the unpacked development build (pinned by the manifest `key`). The Web
@@ -26,12 +26,22 @@ def host_manifest_paths(installed_only=True):
     return {name:SUPPORT/rel/'NativeMessagingHosts'/f'{HOST_NAME}.json'
             for name,rel in BROWSERS.items() if not installed_only or (SUPPORT/rel).is_dir()}
 
+def native_binary(state):
+    return state/'bin'/'tcg-order-printer-host'
+
+def require_native_binary(state):
+    binary=native_binary(state)
+    if not binary.is_file() or not os.access(binary,os.X_OK):
+        raise SystemExit('Rust native host missing. Run ./install.sh to build and install it, then run setup again.')
+    return binary
+
 def write_launcher(state):
-    # Browsers launch the host without a shell environment; pin the venv's
-    # interpreter so the host never depends on whatever python3 is on PATH.
+    # Rust is the browser-facing host. Pin the persistent Python processor's
+    # interpreter too; neither executable depends on the browser's PATH.
+    binary=require_native_binary(state)
     launcher=state/'bin'/'native-host'
     launcher.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-    launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m tcg_order_printer_helper --state {shlex.quote(str(state))} host "$@"\n')
+    launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(str(binary))} --state {shlex.quote(str(state))} --python {shlex.quote(sys.executable)} "$@"\n')
     os.chmod(launcher,0o700)
     return launcher
 
@@ -134,6 +144,7 @@ def run(state,printer=None,return_address=None,extension_ids=None,interactive=Tr
     if not all(isinstance(i,str) and EXTENSION_ID.fullmatch(i) for i in extension_ids): raise SystemExit('Invalid extension ID. Copy the 32-letter ID from the extension setup page.')
     if not host_manifest_paths():
         raise SystemExit('No supported browser profile found. Open Chrome, Edge, Brave, Arc, Vivaldi, Chromium or Helium once, quit it, then run setup again.')
+    require_native_binary(state)
     if not next(p for p in printers if p['name']==printer)['label_4x6']:
         print(f'Warning: {printer} does not list 4x6 (w288h432) media; labels may be scaled or cropped.')
     conf={**existing,'printer':printer,'return_address':return_address,'extension_ids':extension_ids,
@@ -160,6 +171,12 @@ def doctor(state):
         launcher=state/'bin'/'native-host'
         executable=launcher.is_file() and os.access(launcher,os.X_OK)
         checks.append(('launcher',executable,str(launcher) if executable else 'Run setup again to recreate the native host launcher.'))
+        binary=native_binary(state)
+        try:
+            result=subprocess.run([str(binary),'--version'],capture_output=True,text=True,timeout=5)
+            rust_ok=result.returncode==0 and result.stdout.strip()=='tcg-order-printer-host '+__version__
+        except (OSError,subprocess.TimeoutExpired): rust_ok=False
+        checks.append(('rust host',rust_ok,str(binary) if rust_ok else 'Run ./install.sh to build and install the Rust native host again.'))
         paths=host_manifest_paths()
         if not paths: checks.append(('browser',False,'Open a supported browser once, quit it, then run setup again.'))
         for browser,path in paths.items():

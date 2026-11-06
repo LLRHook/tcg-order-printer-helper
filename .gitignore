@@ -3,5 +3,6 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+target/
 # Real packing slips and generated labels contain buyer addresses.
 *.pdf

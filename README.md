@@ -2,7 +2,7 @@
 
 Local print helper for the [TCG Order Printer](https://github.com/LLRHook/tcg-order-printer) browser extension. With it, one click on a TCGplayer order page prints the official packing slip **and** a matching 4×6 address label straight to your label printer, with no print dialog.
 
-**Requirements:** macOS, Python 3.10+ ([python.org](https://www.python.org/downloads/macos/) recommended), a 4×6 label printer added in System Settings → Printers & Scanners, and a Chromium browser (Chrome, Edge, Brave, Arc, Vivaldi, Chromium or Helium).
+**Requirements:** macOS, Python 3.10+ ([python.org](https://www.python.org/downloads/macos/) recommended), Rust 1.93.1 ([rustup](https://rustup.rs/)), a 4×6 label printer added in System Settings → Printers & Scanners, and a Chromium browser (Chrome, Edge, Brave, Arc, Vivaldi, Chromium or Helium).
 
 ## Install
 
@@ -12,7 +12,7 @@ cd tcg-order-printer-helper
 ./install.sh
 ```
 
-The setup wizard asks for:
+The installer builds the Rust native host with locked dependencies and installs the Python PDF processor in a private environment. The setup wizard asks for:
 
 1. **Label printer:** printers that support 4×6 media are marked.
 2. **Return address:** 2–4 lines printed on every label.
@@ -22,7 +22,7 @@ It then registers the helper with every supported browser it finds and can print
 
 The test-label prompt defaults to **no**. Press Enter to finish without printing. Open your browser once before setup so its profile can be found.
 
-Re-run `./install.sh` any time to upgrade or change settings. It reuses a working runtime instead of clearing it first, and keeps your settings and print history if installation fails. For a first install with a specific interpreter, use `PYTHON=/path/to/python3 ./install.sh` (Python 3.10+).
+Re-run `./install.sh` any time to upgrade or change settings. It builds Rust before changing the installed helper, reuses a working Python runtime instead of clearing it first, and keeps your settings and print history if installation fails. For a first install with a specific interpreter, use `PYTHON=/path/to/python3 ./install.sh` (Python 3.10+).
 
 ## Commands
 
@@ -37,7 +37,7 @@ helper uninstall          # unregister from browsers
 helper uninstall --purge  # also delete settings and history
 ```
 
-`doctor` exits with status 1 and names the fix when settings, the printer queue, launcher or browser registration need repair. A supported browser profile and a matching native host manifest are required for a successful check. A paused or unavailable printer is not reported as ready.
+`doctor` exits with status 1 and names the fix when settings, the printer queue, Rust executable, launcher or browser registration need repair. A supported browser profile and a matching native host manifest are required for a successful check. A paused or unavailable printer is not reported as ready. If the Rust executable is missing or has the wrong version, rerun `./install.sh`.
 
 ## How it works
 
@@ -48,9 +48,11 @@ The extension captures the packing-slip PDF that TCGplayer's own **Print Default
 - sends slip + label to your printer as one CUPS job, and
 - records each click by request ID, order ID and PDF hash so a retry never prints twice.
 
+The installed launcher runs Rust by default. Rust owns native message framing, origin authorization, JSON/request/UUID/base64/PDF-envelope validation and response correlation. It starts one persistent Python processor per connection. Python retains PDF text extraction, packing-slip validation, label layout, SQLite history, setup and CUPS submission/status checks. The Python `host` command also enters Rust; it does not fall back to a Python-only host. This is a bounded native host port, not a full PDF engine rewrite or a measured performance claim.
+
 An exact retry reuses the recorded job. Reusing that request ID for another order or different PDF bytes is refused. A new explicit click can print the order again after its previous job has completed. If submission times out or CUPS does not confirm a job handle, the helper keeps the request uncertain and blocks retries. Check the printer queue before trying to resolve an uncertain submission; the label may already have printed. Rerunning setup or the installer keeps this history.
 
-Native messaging uses host `io.github.llrhook.tcg_order_printer`, protocol version 2. `ping` takes `{ "command": "ping" }`. Printing takes `{ "command": "print", "orderId": "...", "requestId": "UUID", "pdfBase64": "..." }`. Successful replies retain the order ID, normalized request UUID and job handle. Refusals use `{ "ok": false, "error": "STABLE_CODE" }`, without addresses, file paths or tracebacks.
+Native messaging uses host `io.github.llrhook.tcg_order_printer`, protocol version 2. `ping` takes `{ "command": "ping" }` and reports `nativeHost: "rust"` when ready. Printing takes `{ "command": "print", "orderId": "...", "requestId": "UUID", "pdfBase64": "..." }`. Successful print replies retain the order ID, normalized request UUID and job handle. Refusals use `{ "ok": false, "error": "STABLE_CODE" }`, without addresses, file paths or tracebacks. A lost or invalid processor response closes the connection after a stable local-helper error; Rust never restarts and resubmits that request within the session.
 
 | Refusal | Action |
 |---|---|
@@ -68,13 +70,20 @@ Everything stays on your computer. The helper makes no network requests. Slips a
 ## Development
 
 ```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
 python3 -m venv .venv && .venv/bin/pip install -e .
+export TCG_TEST_RUST_HOST="$PWD/target/release/tcg-order-printer-host"
 cd tests && ../.venv/bin/python -m unittest
 # Optional regression over real exports (never commit them: they contain buyer addresses)
 TCG_SAMPLES=~/Downloads ../.venv/bin/python -m unittest
 ```
 
-The default suite includes synthetic PDF regressions, framed native-host subprocess tests, setup/doctor checks and an installer harness. CUPS commands and job status are mocked, browser profiles and HOME are disposable, and no physical job is sent. The installer harness uses a fake Python executable to test failure and upgrade behavior without downloading dependencies. These checks do not establish compatibility with a real printer or a clean macOS user account.
+The Rust suite checks framing, authorization, validation and reply correlation. The Python suite includes synthetic PDF regressions, subprocess parity between Rust and the legacy Python protocol, persistent-worker checks, setup/doctor checks and an installer harness. Build the Rust executable before running the Python suite; the suite does not download or compile it automatically. CUPS commands and job status are mocked, browser profiles and HOME are disposable, and no physical job is sent. The installer harness uses fake Python and Cargo executables to test failure and upgrade behavior without downloading dependencies. These checks do not establish compatibility with a real printer or a clean macOS user account.
+
+`cargo package --locked` packages the Rust host source locally. `python -m pip wheel .` packages the Python processor; that wheel alone does not install the Rust host or register a browser. The supported complete installation is `./install.sh` from this repository. Neither packaging command uploads anything.
 
 ## License
 

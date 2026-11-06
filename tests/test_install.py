@@ -26,9 +26,13 @@ class InstallerTest(unittest.TestCase):
         # Override only uname so this shell harness can also run on CI hosts.
         tools=Path(self.tmp.name)/'tools'; tools.mkdir()
         (tools/'uname').write_text('#!/bin/sh\necho Darwin\n'); (tools/'uname').chmod(0o700)
+        (tools/'cargo').write_text('#!/bin/sh\nif [ -n "$FAIL_CARGO" ]; then exit 1; fi\nmkdir -p "$CARGO_TARGET_DIR/release"\nprintf "#!/bin/sh\\necho tcg-order-printer-host 1.0.0\\n" > "$CARGO_TARGET_DIR/release/tcg-order-printer-host"\nchmod 700 "$CARGO_TARGET_DIR/release/tcg-order-printer-host"\n')
+        (tools/'cargo').chmod(0o700)
         self.env={**os.environ,'HOME':str(self.home),'PYTHON':str(self.fake),
-                  'INSTALL_CALLS':str(self.calls),'PATH':str(tools)+os.pathsep+os.environ['PATH']}
+                  'INSTALL_CALLS':str(self.calls),'PATH':str(tools)+os.pathsep+os.environ['PATH'],
+                  'CARGO_TARGET_DIR':str(Path(self.tmp.name)/'target')}
         self.env.pop('FAIL_INSTALL',None)
+        self.env.pop('FAIL_CARGO',None)
 
     def install(self,*args):
         return subprocess.run(['/bin/bash',str(REPO/'install.sh'),*args],cwd=REPO,
@@ -44,6 +48,7 @@ class InstallerTest(unittest.TestCase):
         self.assertIn(['-m','venv',str(self.state/'runtime')],calls)
         self.assertEqual(calls[-1],['-m','tcg_order_printer_helper','setup','--non-interactive','--printer','Label'])
         self.assertFalse(any('--clear' in call or '--upgrade' in call for call in calls))
+        self.assertTrue((self.state/'bin/tcg-order-printer-host').is_file())
 
     def test_failed_upgrade_preserves_runtime_settings_and_history(self):
         self.assertEqual(self.install().returncode,0)
@@ -75,3 +80,13 @@ class InstallerTest(unittest.TestCase):
         self.assertIn('runtime cannot start',result.stderr)
         self.assertEqual(marker.read_text(),'existing package')
         self.assertFalse(self.calls.exists())
+
+    def test_failed_rust_build_leaves_the_existing_install_untouched(self):
+        self.assertEqual(self.install().returncode,0)
+        host=self.state/'bin/tcg-order-printer-host'; before=host.read_bytes()
+        self.calls.write_text(''); self.env['FAIL_CARGO']='1'
+        result=self.install()
+        self.assertEqual(result.returncode,1)
+        self.assertIn('Rust native host build failed',result.stderr)
+        self.assertEqual(host.read_bytes(),before)
+        self.assertEqual(self.recorded(),[['-c','import sys; sys.exit(sys.version_info < (3, 10))']])

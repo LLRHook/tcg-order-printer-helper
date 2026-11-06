@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest import mock
 from tcg_order_printer_helper import core, native_host, wizard
 from fixtures import slip, ORDER_A, ORDER_B
+import safe_cups
 
 EXT='a'*32
 ORIGIN=f'chrome-extension://{EXT}/'
@@ -154,6 +155,7 @@ class WizardTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             support=Path(tmp)/'support'; (support/'Google/Chrome').mkdir(parents=True)
             state=Path(tmp)/'state'
+            safe_cups.install_host(state)
             with mock.patch.object(wizard,'SUPPORT',support), \
                  mock.patch.object(core,'list_printers',return_value=[{'name':'Label','default':False,'label_4x6':True}]), \
                  mock.patch.object(core,'printer_ready',return_value=True), \
