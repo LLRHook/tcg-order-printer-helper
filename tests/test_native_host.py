@@ -1,4 +1,4 @@
-import base64, hashlib, io, json, os, sqlite3, struct, tempfile, threading, time, unittest, uuid
+import base64, hashlib, io, json, os, sqlite3, struct, tempfile, threading, unittest, uuid
 from pathlib import Path
 from unittest import mock
 from pypdf import PdfReader
@@ -193,17 +193,46 @@ class HostTest(unittest.TestCase):
     def test_inflight_same_request_waits_for_lock_and_returns_submitted(self):
         token=str(uuid.uuid4())
         msg=self.print_message(token=token)
-        entered=threading.Event(); results=[]
+        submitting=threading.Event()
+        replay_started=threading.Event()
+        replay_read=threading.Event()
+        results=[]
+        locking=core.locked
+
+        def observed_lock(state):
+            if threading.current_thread() is not original:
+                replay_started.set()
+            return locking(state)
+
         def slow_submit(path,conf,title):
-            entered.set(); time.sleep(0.25); return 'Label-99'
+            submitting.set()
+            if not replay_started.wait(5):
+                raise RuntimeError("Replay did not reach the process lock")
+            return 'Label-99'
+
+        def finish_after_replay(job):
+            # Completion can otherwise win the next lock on some platforms.
+            # Exercise submitted and completed replays in a deliberate order.
+            if not replay_read.wait(5):
+                raise RuntimeError("Replay did not read the submitted job")
+            return {'job-state':9, 'job-media-sheets-completed':2}
+
         self.mocks[1].side_effect=slow_submit
-        th=threading.Thread(target=lambda: results.append(native_host.handle(msg,state=self.state)))
-        th.start()
-        self.assertTrue(entered.wait(5))
-        replay=native_host.handle(msg,state=self.state)
-        th.join(5)
+        self.mocks[2].side_effect=finish_after_replay
+        original=threading.Thread(target=lambda: results.append(native_host.handle(msg,state=self.state)))
+        with mock.patch.object(core,'locked',side_effect=observed_lock):
+            original.start()
+            try:
+                self.assertTrue(submitting.wait(5))
+                replay=native_host.handle(msg,state=self.state)
+            finally:
+                replay_read.set()
+                original.join(5)
+        self.assertFalse(original.is_alive())
         self.assertEqual(results[0]['state'],'completed')
         self.assertEqual((replay['ok'],replay['state'],replay['job'],replay['reusedRequest']),(True,'submitted','Label-99',True))
+        completed=native_host.handle(msg,state=self.state)
+        self.assertEqual((completed['state'],completed['job'],completed['reusedRequest']),('duplicate','Label-99',True))
         self.assertEqual(self.mocks[1].call_count,1)
 
     def test_tampered_stored_input_on_disk_is_rejected_not_printed_with_cached_label(self):
