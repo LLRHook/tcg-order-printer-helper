@@ -1,8 +1,10 @@
-import base64, io, json, struct, tempfile, unittest, uuid
+import base64, hashlib, io, json, os, sqlite3, struct, tempfile, threading, time, unittest, uuid
 from pathlib import Path
 from unittest import mock
+from pypdf import PdfReader
+from reportlab.pdfgen import canvas
 from tcg_order_printer_helper import core, native_host, wizard
-from fixtures import slip, ORDER_A, ORDER_B
+from fixtures import slip, ORDER_A, ORDER_B, ADDRESS
 
 EXT='a'*32
 ORIGIN=f'chrome-extension://{EXT}/'
@@ -21,6 +23,8 @@ def replies(stream):
 
 class HostTest(unittest.TestCase):
     def setUp(self):
+        native_host.clear_caches()
+        self.addCleanup(native_host.clear_caches)
         self.tmp=tempfile.TemporaryDirectory(); self.state=Path(self.tmp.name)
         core.save_config(self.state,{'printer':'Label','return_address':['My Shop','1 Main St','Townsville, VA 20000'],'extension_ids':[EXT]})
         patches=[mock.patch.object(core,'printer_ready',return_value=True),
@@ -80,6 +84,158 @@ class HostTest(unittest.TestCase):
         out=io.BytesIO()
         code=native_host.serve(ORIGIN,io.BytesIO(struct.pack('=I',native_host.MAX_MESSAGE+1)),out,self.state)
         self.assertEqual((code,replies(out)[0]['error']),(1,'MESSAGE_TOO_LARGE'))
+
+    def test_first_print_parses_once_and_replay_parses_zero_times(self):
+        pdf_bytes=slip(((ORDER_A,10),),lines_per_page=10)
+        msg=self.print_message(data=pdf_bytes)
+        with mock.patch.object(core,'parse',wraps=core.parse) as parse_spy, \
+             mock.patch.object(core,'build',wraps=core.build) as build_spy:
+            _,out1=self.serve(msg)
+            self.assertEqual((out1[0]['state'],out1[0]['pages']),('completed',11))
+            self.assertEqual((parse_spy.call_count,build_spy.call_count),(1,1))
+            parse_spy.reset_mock(); build_spy.reset_mock()
+            _,out2=self.serve(msg)
+            self.assertEqual((out2[0]['state'],out2[0]['pages'],out2[0]['reusedRequest']),('duplicate',11,True))
+            self.assertEqual((parse_spy.call_count,build_spy.call_count),(0,0))
+
+    def test_replay_error_boundaries_and_legacy_ledger(self):
+        pdf_a=slip(((ORDER_A,2),))
+        pdf_b=slip(((ORDER_B,1),))
+        token=str(uuid.uuid4())
+        _,out=self.serve(
+            self.print_message(data=pdf_a,order=ORDER_A,token=token),
+            self.print_message(data=pdf_b,order=ORDER_B,token=token),
+            self.print_message(data=pdf_a,order=ORDER_B,token=token),
+        )
+        self.assertEqual(out[0]['state'],'completed')
+        self.assertEqual(out[1]['error'],'REQUEST_ID_ORDER_MISMATCH')
+        self.assertEqual(out[2]['error'],'PDF_ORDER_MISMATCH')
+
+        # Replay of an unresolved request still requires queue check.
+        core.update_job_state(self.state,'Label-7','uncertain')
+        _,out_uncertain=self.serve(self.print_message(data=pdf_a,order=ORDER_A,token=token))
+        self.assertEqual(out_uncertain[0]['error'],'PREVIOUS_SUBMISSION_NEEDS_QUEUE_CHECK')
+
+        # Legacy v1.0.0 7-column ledger row (pages=NULL) replays cleanly with accurate page count.
+        legacy_state=Path(self.tmp.name)/'legacy'
+        core.save_config(legacy_state,{'printer':'Label','return_address':['My Shop','1 Main St','Townsville, VA 20000'],'extension_ids':[EXT]})
+        legacy_token=str(uuid.uuid4())
+        sha_a=hashlib.sha256(pdf_a).hexdigest()
+        db=sqlite3.connect(legacy_state/'ledger.sqlite3')
+        db.execute('create table orders (id text primary key, state text, hash text, job text, output text)')
+        db.execute('create table print_requests (request_id text primary key, order_id text, state text, hash text, job text, output text, created_at text)')
+        db.execute('create table print_history (order_id text, job text, state text, hash text, output text, recorded_at text, primary key(order_id,job))')
+        db.execute('insert into print_requests values (?,?,?,?,?,?,?)',(legacy_token,ORDER_A,'completed',sha_a,'Label-9','/tmp/o.pdf','2026-01-01T00:00:00'))
+        db.commit(); db.close()
+        with mock.patch.object(core,'parse',wraps=core.parse) as parse_spy:
+            res=native_host.handle(self.print_message(data=pdf_a,order=ORDER_A,token=legacy_token),state=legacy_state)
+        self.assertEqual((res['state'],res['pages'],res['job'],res['reusedRequest']),('duplicate',3,'Label-9',True))
+        self.assertEqual(parse_spy.call_count,0)
+
+    def test_reprint_reuses_cached_parse_and_verified_output_until_invalidated(self):
+        pdf_bytes=slip(((ORDER_A,3),))
+        self.mocks[1].side_effect=['Label-1','Label-2','Label-3','Label-4']
+        submitted_paths=[]
+        def capture_submit(path,conf,title):
+            submitted_paths.append(Path(path))
+            return f'Label-{len(submitted_paths)}'
+        self.mocks[1].side_effect=capture_submit
+
+        with mock.patch.object(core,'parse',wraps=core.parse) as parse_spy, \
+             mock.patch.object(core,'build',wraps=core.build) as build_spy:
+            _,out1=self.serve(self.print_message(data=pdf_bytes))
+            self.assertEqual(out1[0]['state'],'completed')
+            self.assertEqual((parse_spy.call_count,build_spy.call_count),(1,1))
+            first_bytes=submitted_paths[0].read_bytes()
+
+            # Explicit reprint with new requestId reuses parse cache and verified label PDF.
+            parse_spy.reset_mock(); build_spy.reset_mock()
+            _,out2=self.serve(self.print_message(data=pdf_bytes))
+            self.assertEqual(out2[0]['state'],'completed')
+            self.assertEqual((parse_spy.call_count,build_spy.call_count),(0,0))
+            self.assertEqual(submitted_paths[1].read_bytes(),first_bytes)
+            self.assertEqual(oct(os.stat(submitted_paths[1]).st_mode & 0o777),'0o600')
+
+            # Changing return_address invalidates layout_hash and forces a fresh build.
+            parse_spy.reset_mock(); build_spy.reset_mock()
+            core.save_config(self.state,{'printer':'Label','return_address':['New Shop Name','99 Oak Rd','Austin, TX 78701'],'extension_ids':[EXT]})
+            _,out3=self.serve(self.print_message(data=pdf_bytes))
+            self.assertEqual(out3[0]['state'],'completed')
+            self.assertEqual((parse_spy.call_count,build_spy.call_count),(0,1))
+            self.assertIn('New Shop Name',PdfReader(submitted_paths[2]).pages[-1].extract_text())
+
+            # Tampering with prior output PDF fails integrity check and forces a fresh build.
+            parse_spy.reset_mock(); build_spy.reset_mock()
+            submitted_paths[2].write_bytes(b'corrupted')
+            _,out4=self.serve(self.print_message(data=pdf_bytes))
+            self.assertEqual(out4[0]['state'],'completed')
+            self.assertEqual((parse_spy.call_count,build_spy.call_count),(0,1))
+            self.assertIn('New Shop Name',PdfReader(submitted_paths[3]).pages[-1].extract_text())
+
+    def test_parse_cache_is_bounded_and_respects_zero_retention(self):
+        sample=[{'id':ORDER_A,'pages':[0],'pagination':[(1,1)],'address':['A','B','C, IL 62701']}]
+        for i in range(native_host.MAX_PARSE_CACHE+10):
+            native_host._put_cached_groups(f'{i:064x}',sample,7)
+        self.assertEqual(len(native_host._PARSE_CACHE),native_host.MAX_PARSE_CACHE)
+        self.assertIsNone(native_host._get_cached_groups(f'{0:064x}',7))
+        self.assertIsNotNone(native_host._get_cached_groups(f'{native_host.MAX_PARSE_CACHE+9:064x}',7))
+        self.assertIsNone(native_host._get_cached_groups(f'{native_host.MAX_PARSE_CACHE+9:064x}',0))
+        self.assertEqual(len(native_host._PARSE_CACHE),0)
+
+    def test_prune_is_throttled_within_burst(self):
+        self.mocks[1].side_effect=[f'Label-{i}' for i in range(5)]
+        with mock.patch.object(core,'prune',wraps=core.prune) as prune_spy:
+            _,out=self.serve(*(self.print_message() for _ in range(5)))
+        self.assertEqual(len(out),5)
+        self.assertTrue(all(o['ok'] for o in out))
+        self.assertEqual(prune_spy.call_count,1)
+
+    def test_inflight_same_request_waits_for_lock_and_returns_submitted(self):
+        token=str(uuid.uuid4())
+        msg=self.print_message(token=token)
+        entered=threading.Event(); results=[]
+        def slow_submit(path,conf,title):
+            entered.set(); time.sleep(0.25); return 'Label-99'
+        self.mocks[1].side_effect=slow_submit
+        th=threading.Thread(target=lambda: results.append(native_host.handle(msg,state=self.state)))
+        th.start()
+        self.assertTrue(entered.wait(5))
+        replay=native_host.handle(msg,state=self.state)
+        th.join(5)
+        self.assertEqual(results[0]['state'],'completed')
+        self.assertEqual((replay['ok'],replay['state'],replay['job'],replay['reusedRequest']),(True,'submitted','Label-99',True))
+        self.assertEqual(self.mocks[1].call_count,1)
+
+    def test_tampered_stored_input_on_disk_is_rejected_not_printed_with_cached_label(self):
+        pdf_a=slip(((ORDER_A,1),))
+        pdf_b=slip(((ORDER_B,1),))
+        _,out1=self.serve(self.print_message(data=pdf_a,order=ORDER_A))
+        self.assertEqual(out1[0]['state'],'completed')
+        stored=next((self.state/'inputs').glob('*.pdf'))
+        stored.write_bytes(pdf_b)
+        for p in (self.state/'labels').glob('*.pdf'): p.unlink()
+        _,out2=self.serve(self.print_message(data=pdf_a,order=ORDER_A))
+        self.assertEqual(out2[0]['error'],'PDF_ORDER_MISMATCH')
+        self.assertEqual(self.mocks[1].call_count,1)
+
+    def test_host_enforces_visual_order_and_complete_page_count(self):
+        def draw(items):
+            s=io.BytesIO(); c=canvas.Canvas(s,pagesize=(612,792))
+            for x,top,text in items:
+                c.setFont('Helvetica',10); c.drawString(x,792-top,text)
+            c.showPage(); c.save(); return s.getvalue()
+        hdr=[(36,46,'Ship To:')]+[(36,62+12*i,a) for i,a in enumerate(ADDRESS)]
+        wrong_draw=draw(hdr+[(36,155,'Order Number:'),(300,400,ORDER_B),(110,155,ORDER_A),(516,755,'Page 1 of 1')])
+        split_12=draw(hdr+[(36,155,f'Order Number: {ORDER_A}'),(36,755,f'Order Number: {ORDER_A}'),(500,755,'Page 1 of 1'),(551.2,755,'2')])
+        _,out=self.serve(
+            self.print_message(data=wrong_draw,order=ORDER_B),
+            self.print_message(data=wrong_draw,order=ORDER_A),
+            self.print_message(data=split_12,order=ORDER_A),
+        )
+        self.assertEqual(out[0]['error'],'PDF_ORDER_MISMATCH')
+        self.assertEqual(out[1]['state'],'completed')
+        self.assertEqual(out[2]['error'],'UNSUPPORTED_PACKING_SLIP')
+        self.assertEqual(self.mocks[1].call_count,1)
 
 class WizardTest(unittest.TestCase):
     def test_non_interactive_setup_registers_installed_browsers(self):
