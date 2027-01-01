@@ -2,9 +2,8 @@ import base64, hashlib, io, json, os, sqlite3, struct, tempfile, threading, unit
 from pathlib import Path
 from unittest import mock
 from pypdf import PdfReader
-from reportlab.pdfgen import canvas
 from tcg_order_printer_helper import core, native_host, wizard
-from fixtures import slip, ORDER_A, ORDER_B, ADDRESS
+from fixtures import draw_pdf, slip, ORDER_A, ORDER_B, ADDRESS
 
 EXT='a'*32
 ORIGIN=f'chrome-extension://{EXT}/'
@@ -62,6 +61,41 @@ class HostTest(unittest.TestCase):
         self.assertEqual((out[0]['state'],out[0]['job'],out[0]['pages']),('completed','Label-7',2))
         self.assertTrue(out[1]['reusedRequest'])
         self.assertEqual(self.mocks[1].call_count,1)
+
+    def test_large_order_receipt_and_media_options(self):
+        self.mocks[2].return_value={'job-state':9,'job-media-sheets-completed':121}
+        msg=self.print_message(slip(((ORDER_A,120),)))
+        _,(printed,replay)=self.serve(msg,msg)
+        self.assertEqual(printed,{'ok':True,'state':'completed','orderId':ORDER_A,'pages':121,
+                                  'job':'Label-7','requestId':msg['requestId'],'sheets':121})
+        self.assertEqual(replay,{'ok':True,'state':'duplicate','orderId':ORDER_A,'pages':121,
+                                 'job':'Label-7','requestId':msg['requestId'],'reusedRequest':True})
+        self.mocks[1].assert_called_once()
+        path,conf,_=self.mocks[1].call_args.args
+        self.assertEqual(conf['lp_options'],['media=w288h432','orientation-requested=3','sides=one-sided'])
+        pages=PdfReader(path).pages
+        self.assertEqual(len(pages),121)
+        self.assertIn('Page 120 of 120',pages[-2].extract_text())
+        self.assertIn('Order '+ORDER_A,pages[-1].extract_text())
+
+    def test_page_identity_mismatch_never_reaches_submission(self):
+        with mock.patch.object(core,'_miner_page_id',return_value=None):
+            _,out=self.serve(self.print_message())
+        self.assertEqual(out,[{'ok':False,'error':'UNSUPPORTED_PACKING_SLIP'}])
+        self.mocks[1].assert_not_called()
+        self.assertFalse((self.state/'ledger.sqlite3').exists())
+
+    def test_previous_layout_replays_but_fresh_click_rebuilds(self):
+        message=self.print_message()
+        self.mocks[1].side_effect=['Label-1','Label-2']
+        with mock.patch.object(core,'LAYOUT_VERSION',1):
+            _,(original,)=self.serve(message)
+        native_host.clear_caches()
+        with mock.patch.object(core,'build',wraps=core.build) as build:
+            _,(replay,fresh)=self.serve(message,self.print_message())
+        self.assertEqual((original['job'],replay['job'],fresh['job']),('Label-1','Label-1','Label-2'))
+        self.assertTrue(replay['reusedRequest'])
+        self.assertEqual(build.call_count,1)
 
     def test_order_mismatch_rejected(self):
         _,out=self.serve(self.print_message(order=ORDER_B))
@@ -248,14 +282,9 @@ class HostTest(unittest.TestCase):
         self.assertEqual(self.mocks[1].call_count,1)
 
     def test_host_enforces_visual_order_and_complete_page_count(self):
-        def draw(items):
-            s=io.BytesIO(); c=canvas.Canvas(s,pagesize=(612,792))
-            for x,top,text in items:
-                c.setFont('Helvetica',10); c.drawString(x,792-top,text)
-            c.showPage(); c.save(); return s.getvalue()
         hdr=[(36,46,'Ship To:')]+[(36,62+12*i,a) for i,a in enumerate(ADDRESS)]
-        wrong_draw=draw(hdr+[(36,155,'Order Number:'),(300,400,ORDER_B),(110,155,ORDER_A),(516,755,'Page 1 of 1')])
-        split_12=draw(hdr+[(36,155,f'Order Number: {ORDER_A}'),(36,755,f'Order Number: {ORDER_A}'),(500,755,'Page 1 of 1'),(551.2,755,'2')])
+        wrong_draw=draw_pdf([hdr+[(36,155,'Order Number:'),(300,400,ORDER_B),(110,155,ORDER_A),(516,755,'Page 1 of 1')]])
+        split_12=draw_pdf([hdr+[(36,155,f'Order Number: {ORDER_A}'),(36,755,f'Order Number: {ORDER_A}'),(500,755,'Page 1 of 1'),(551.2,755,'2')]])
         _,out=self.serve(
             self.print_message(data=wrong_draw,order=ORDER_B),
             self.print_message(data=wrong_draw,order=ORDER_A),
@@ -267,6 +296,18 @@ class HostTest(unittest.TestCase):
         self.assertEqual(self.mocks[1].call_count,1)
 
 class WizardTest(unittest.TestCase):
+    def test_sample_uses_the_same_direct_label(self):
+        def inspect_pdf(path,conf,title):
+            pages=PdfReader(path).pages
+            self.assertEqual(len(pages),1)
+            self.assertEqual(tuple(pages[0].mediabox),(0,0,288,432))
+            self.assertIn('Test Recipient',pages[0].extract_text())
+            self.assertIn('Order TEST0000-000000-00000',pages[0].extract_text())
+            return 'Mock-1'
+        with mock.patch.object(core,'submit',side_effect=inspect_pdf) as submit:
+            self.assertEqual(wizard.test_print({'return_address':['Shop','1 Main St']}),'Mock-1')
+        submit.assert_called_once()
+
     def test_non_interactive_setup_registers_installed_browsers(self):
         with tempfile.TemporaryDirectory() as tmp:
             support=Path(tmp)/'support'; (support/'Google/Chrome').mkdir(parents=True)

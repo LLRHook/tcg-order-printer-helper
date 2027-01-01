@@ -1,12 +1,11 @@
 import glob, hashlib, io, os, sqlite3, tempfile, tracemalloc, unittest
 from pathlib import Path
 from unittest import mock
-import pdfplumber
+import weakref
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject, RectangleObject
-from reportlab.pdfgen import canvas
 from tcg_order_printer_helper import core
-from fixtures import slip, ORDER_A, ORDER_B, ADDRESS
+from fixtures import draw_pdf, slip, ORDER_A, ORDER_B, ADDRESS
 
 CONF={'printer':'Label','return_address':['My Shop','1 Main St','Townsville, VA 20000'],
       'lp_options':core.DEFAULT_LP_OPTIONS,'retention_days':7}
@@ -56,29 +55,18 @@ class ParseTest(unittest.TestCase):
         core.save_config(self.dir,CONF)
         self.assertEqual(core.load_config(self.dir)['printer'],'Label')
 
-    def _draw_pdf(self,pages):
-        stream=io.BytesIO(); c=canvas.Canvas(stream,pagesize=(612,792))
-        for items in pages:
-            for x,top,text in items:
-                c.setFont('Helvetica',10); c.drawString(x,792-top,text)
-            c.showPage()
-        c.save(); return stream.getvalue()
-
     def test_multipage_parse_flushes_each_page_for_bounded_memory(self):
         source=self.write(slip(((ORDER_A,20),),lines_per_page=20))
-        flush_calls=0
-        orig_open=pdfplumber.open
-        def counting_open(*a,**kw):
-            pdf=orig_open(*a,**kw)
-            for p in pdf.pages:
-                orig_flush=p.flush_cache
-                def w_flush(_o=orig_flush):
-                    nonlocal flush_calls; flush_calls+=1; return _o()
-                p.flush_cache=w_flush
-            return pdf
+        pages=[]
+        class TrackedPage(core.SlipPage):
+            def __init__(page,*args):
+                if pages:
+                    self.assertIsNone(pages[-1](), 'Previous page layout was retained')
+                super().__init__(*args)
+                pages.append(weakref.ref(page))
         tracemalloc.start()
         try:
-            with mock.patch.object(pdfplumber,'open',side_effect=counting_open):
+            with mock.patch.object(core,'SlipPage',TrackedPage):
                 groups=core.parse(source)
             _,peak=tracemalloc.get_traced_memory()
         finally:
@@ -86,7 +74,8 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(len(groups),1)
         self.assertEqual(groups[0]['pages'],list(range(20)))
         self.assertEqual(groups[0]['address'],ADDRESS)
-        self.assertEqual(flush_calls,20)
+        self.assertEqual(len(pages),20)
+        self.assertTrue(all(ref() is None for ref in pages))
         self.assertLess(peak,25*1024*1024)
 
     def test_parse_uses_visual_position_not_draw_order(self):
@@ -94,34 +83,34 @@ class ParseTest(unittest.TestCase):
         std_head=hdr+[(36,155,f'Order Number: {ORDER_A}')]
         # Label drawn, unrelated order B elsewhere, real order A beside label.
         split_order=[(36,155,'Order Number:'),(300,400,ORDER_B),(110,155,ORDER_A),(516,755,'Page 1 of 1')]
-        groups=core.parse(self.write(self._draw_pdf([hdr+split_order]),'split_order_p1.pdf'))
+        groups=core.parse(self.write(draw_pdf([hdr+split_order]),'split_order_p1.pdf'))
         self.assertEqual([g['id'] for g in groups],[ORDER_A])
 
         # Same split pattern on continuation page 2 of 2.
         p1=std_head+[(36,755,f'Order Number: {ORDER_A}'),(516,755,'Page 1 of 2')]
         p2=[(36,755,'Order Number:'),(300,400,ORDER_B),(110,755,ORDER_A),(516,755,'Page 2 of 2')]
-        groups=core.parse(self.write(self._draw_pdf([p1,p2]),'split_order_p2.pdf'))
+        groups=core.parse(self.write(draw_pdf([p1,p2]),'split_order_p2.pdf'))
         self.assertEqual([(g['id'],g['pages']) for g in groups],[(ORDER_A,[0,1])])
 
         # Hidden second labelled order whose value is drawn before its label.
         hidden_second=std_head+[(36,755,f'Order Number: {ORDER_A}'),(516,755,'Page 1 of 1'),(374,400,ORDER_B),(300,400,'Order Number:')]
         with self.assertRaisesRegex(ValueError,'exactly one order'):
-            core.parse(self.write(self._draw_pdf([hidden_second]),'hidden_second.pdf'))
+            core.parse(self.write(draw_pdf([hidden_second]),'hidden_second.pdf'))
 
         # Split page count reading "Page 1 of 12" with "2" drawn separately.
         split_12=std_head+[(36,755,f'Order Number: {ORDER_A}'),(500,755,'Page 1 of 1'),(551.2,755,'2')]
         with self.assertRaisesRegex(ValueError,'continuation page'):
-            core.parse(self.write(self._draw_pdf([split_12]),'split_12.pdf'))
+            core.parse(self.write(draw_pdf([split_12]),'split_12.pdf'))
 
         # "Page 1 of" and "3" drawn apart with stray "1" between them.
         split_stray=std_head+[(500,755,'Page 1 of'),(42,400,'1'),(545,755,'3'),(36,755,f'Order Number: {ORDER_A}')]
         with self.assertRaisesRegex(ValueError,'continuation page'):
-            core.parse(self.write(self._draw_pdf([split_stray]),'split_stray.pdf'))
+            core.parse(self.write(draw_pdf([split_stray]),'split_stray.pdf'))
 
         # Second footer drawn in reverse order.
         rev_footer=std_head+[(36,755,f'Order Number: {ORDER_A}'),(516,755,'Page 1 of 1'),(330,500,'of 3'),(300,500,'Page 2')]
         with self.assertRaisesRegex(ValueError,'native page count'):
-            core.parse(self.write(self._draw_pdf([rev_footer]),'rev_footer.pdf'))
+            core.parse(self.write(draw_pdf([rev_footer]),'rev_footer.pdf'))
 
     def test_build_preserves_printable_annotations_cropbox_and_nonzero_origin(self):
         base_raw=slip(((ORDER_A,1),))
@@ -179,6 +168,9 @@ class ParseTest(unittest.TestCase):
         pages=PdfReader(out).pages
         self.assertEqual(len(pages),5)
         self.assertTrue(all((float(p.mediabox.width),float(p.mediabox.height))==(288,432) for p in pages))
+        for original, result in zip(reader.pages, pages):
+            # pypdf may infer different whitespace after rotation and scaling.
+            self.assertEqual(''.join(original.extract_text().split()), ''.join(result.extract_text().split()))
         self.assertIn('Order '+ORDER_A,pages[4].extract_text())
         self.assertEqual(oct(os.stat(out).st_mode & 0o777),'0o600')
         self.assertEqual(list(self.dir.glob('*.tmp')),[])

@@ -15,7 +15,10 @@ cd tcg-order-printer-helper
 The setup wizard asks for:
 
 1. **Label printer:** printers that support 4×6 media are marked.
-2. **Return address:** 2–4 lines printed on every label.
+2. **Return address.** Enter 2–4 lines. Setup lays out a sample label in memory
+   before changing the configuration or registering a browser. If a line is too
+   wide, shorten it or split it. Use printable Windows-1252 characters. A
+   successful layout check leaves the printer idle until you request a print.
 3. **Extension ID:** copy it from the extension's setup page (it opens when you install the extension).
 
 It then registers the helper with every supported browser it finds and can print a test label. Restart the browser and click **Check connection** on the extension's setup page.
@@ -40,6 +43,10 @@ The extension captures the packing-slip PDF that TCGplayer's own **Print Default
 - reads the ship-to address from the slip and lays out a 4×6 label with your return address,
 - sends slip + label to your printer as one CUPS job, and
 - records each click by request ID so a retry never prints twice.
+
+The helper uses pdfminer.six to read text by position and pypdf to copy the slip pages and draw the label. It checks that both libraries see the same pages in the same order. The label uses built-in Helvetica fonts, so addresses must fit the label and use Windows-1252 characters. If the helper refuses a slip, check the order and use TCGplayer’s **Print Default** to print it manually.
+
+Each print request carries one order. The native message limit is 24 MiB and the decoded PDF limit is 16 MiB. All pages in the order must be present and in sequence.
 
 ## Privacy
 

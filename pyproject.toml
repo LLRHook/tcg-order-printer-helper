@@ -10,10 +10,8 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
-  "pdfplumber==0.11.10",
-  "pillow==13.0.0",
+  "pdfminer.six==20260107",
   "pypdf==7.4.2",
-  "reportlab==5.0.1",
 ]
 
 [project.scripts]
