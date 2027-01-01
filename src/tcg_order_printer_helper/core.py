@@ -11,11 +11,12 @@ from pypdf import PdfReader, PdfWriter, Transformation
 from pypdf.generic import ArrayObject, DecodedStreamObject, IndirectObject, NameObject
 
 from .labels import label
-from .slip_text import SlipPage
+from .slip_text import UNKNOWN, SlipPage
 
 DEFAULT_STATE = Path.home() / 'Library/Application Support/TCGOrderPrinter'
 ORDER = re.compile(r'Order\s*Number\s*:\s*([A-Z0-9]{8}-[A-Z0-9]{6}-[A-Z0-9]{5})', re.I)
 PAGINATION = re.compile(r'Page\s*(\d+)\s*of\s*(\d+)', re.I)
+ORDER_ID = re.compile(r'[A-Z0-9]{8}-[A-Z0-9]{6}-[A-Z0-9]{5}', re.I)
 CITY = re.compile(r'^.+,\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?$')
 # 4x6 in label media, in PDF points.
 LABEL_W, LABEL_H = 288, 432
@@ -54,15 +55,13 @@ def connection(state):
             try: os.chmod(db_path, 0o600)
             except OSError: pass
         db.execute('create table if not exists orders (id text primary key, state text, hash text, job text, output text)')
-        db.execute('create table if not exists print_requests (request_id text primary key, order_id text, state text, hash text, job text, output text, created_at text, pages integer, layout_hash text, output_hash text)')
+        db.execute('create table if not exists print_requests (request_id text primary key, order_id text, state text, hash text, job text, output text, created_at text)')
         db.execute('create table if not exists print_history (order_id text, job text, state text, hash text, output text, recorded_at text, primary key(order_id,job))')
-        cols = {row[1] for row in db.execute('pragma table_info(print_requests)')}
-        for col, col_type in (('pages', 'integer'), ('layout_hash', 'text'), ('output_hash', 'text')):
-            if col not in cols:
-                db.execute(f'alter table print_requests add column {col} {col_type}')
+        # Earlier copies of the helper insert into print_requests without naming columns. Keep
+        # that table unchanged so they can still print after a downgrade.
+        db.execute('create table if not exists print_outputs (request_id text primary key, pages integer, layout_hash text, output_hash text)')
         db.execute('create index if not exists idx_orders_job on orders(job)')
         db.execute('create index if not exists idx_print_requests_order_state on print_requests(order_id, state)')
-        db.execute('create index if not exists idx_print_requests_order_hash_layout on print_requests(order_id, hash, layout_hash)')
         db.execute('create index if not exists idx_print_requests_job on print_requests(job)')
         db.execute('create index if not exists idx_print_history_job on print_history(job)')
         yield db
@@ -74,7 +73,8 @@ def lookup_request(state, request_id):
         return None
     with connection(state) as db:
         row = db.execute(
-            'select order_id, state, hash, job, output, pages from print_requests where request_id=?',
+            'select order_id, state, hash, job, output, print_outputs.pages from print_requests '
+            'left join print_outputs using (request_id) where request_id=?',
             (request_id,),
         ).fetchone()
     if not row:
@@ -180,6 +180,14 @@ def _parse_pdf(reader):
         if (len(pg) != 1 or len(PAGINATION.findall(compact)) != 1
                 or re.match(r'[ \t]+\d+[ \t]*(?:\n|$)', text[pg[0].end():])):
             raise ValueError(f'Page {index+1} does not identify its native page count')
+        # Decoration may be turned or use unknown characters. It must not
+        # carry a second order number or page count, or obscure the real one.
+        turned = (page.turned_text, page.turned_text[::-1])
+        if (any(PAGINATION.search(t) for t in turned)
+                or {v.upper() for t in turned for v in ORDER_ID.findall(t)} - {oid}):
+            raise ValueError(f'Page {index+1} has another order number or a page count in turned text')
+        if any(UNKNOWN in line and (ORDER_ID.search(line) or PAGINATION.search(line)) for line in text.splitlines()):
+            raise ValueError(f'Page {index+1} has an unreadable character beside its order number or page count')
         n, total = map(int, pg[0].groups())
         group = groups.setdefault(oid, dict(id=oid, pages=[], pagination=[], address=None))
         group['pages'].append(index)
@@ -422,9 +430,9 @@ def submit(path,conf,title):
 def _find_reusable_output(db, state, oid, sha, layout_hash):
     labels_dir = (state / 'labels').resolve()
     rows = db.execute(
-        'select output, output_hash from print_requests '
-        'where order_id=? and hash=? and layout_hash=? and output is not null and output_hash is not null '
-        'order by rowid desc limit 4',
+        'select output, print_outputs.output_hash from print_requests join print_outputs using (request_id) '
+        'where order_id=? and hash=? and print_outputs.layout_hash=? and output is not null and print_outputs.output_hash is not null '
+        'order by print_requests.rowid desc limit 4',
         (oid, sha, layout_hash),
     ).fetchall()
     for prev_out, prev_hash in rows:
@@ -475,11 +483,11 @@ def process(source,state,output,expect,request_id,*,groups=None,source_sha=None)
             db.execute('insert or ignore into print_history values (?,?,?,?,?,?)',(oid,old[2],old[0],old[1],old[3],now))
         db.execute('insert or replace into orders values (?,?,?,?,?)',(oid,'submitting',sha,None,str(out)))
         db.execute(
-            'insert into print_requests '
-            '(request_id,order_id,state,hash,job,output,created_at,pages,layout_hash,output_hash) '
-            'values (?,?,?,?,?,?,?,?,?,?)',
-            (request_id,oid,'submitting',sha,None,str(out),now,pages,layout_hash,out_hash),
+            'insert into print_requests (request_id,order_id,state,hash,job,output,created_at) '
+            'values (?,?,?,?,?,?,?)',
+            (request_id,oid,'submitting',sha,None,str(out),now),
         )
+        db.execute('insert or replace into print_outputs values (?,?,?,?)',(request_id,pages,layout_hash,out_hash))
         # Intent for both the order and request is durable BEFORE invoking LP.
         db.commit()
         try:

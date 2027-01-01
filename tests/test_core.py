@@ -193,7 +193,7 @@ class ParseTest(unittest.TestCase):
         path=self.write(payload,'big.bin')
         self.assertEqual(core.digest(path),hashlib.sha256(payload).hexdigest())
 
-    def test_legacy_v1_ledger_schema_migrates_cleanly(self):
+    def test_v1_ledger_stays_writable_by_the_old_version(self):
         db=sqlite3.connect(self.dir/'ledger.sqlite3')
         db.execute('create table orders (id text primary key, state text, hash text, job text, output text)')
         db.execute('create table print_requests (request_id text primary key, order_id text, state text, hash text, job text, output text, created_at text)')
@@ -203,9 +203,13 @@ class ParseTest(unittest.TestCase):
         row=core.lookup_request(self.dir,'req-1')
         self.assertEqual(row['order_id'],ORDER_A)
         self.assertIsNone(row['pages'])
-        with core.connection(self.dir) as migrated:
-            cols={r[1] for r in migrated.execute('pragma table_info(print_requests)')}
-        self.assertTrue({'pages','layout_hash','output_hash'}.issubset(cols))
+        with core.connection(self.dir) as db:
+            # The exact statements of the original helper, which name no columns.
+            db.execute('insert or replace into orders values (?,?,?,?,?)',(ORDER_A,'submitting','abc',None,'/tmp/o.pdf'))
+            db.execute('insert into print_requests values (?,?,?,?,?,?,?)',('req-2',ORDER_A,'submitting','abc',None,'/tmp/o.pdf','2026-01-02T00:00:00'))
+            db.execute('insert or ignore into print_history values (?,?,?,?,?,?)',(ORDER_A,'Label-1','completed','abc','/tmp/o.pdf','2026-01-02T00:00:00'))
+            db.commit()
+        self.assertIsNone(core.lookup_request(self.dir,'req-2')['pages'])
 
 @unittest.skipUnless(os.environ.get('TCG_SAMPLES'),'set TCG_SAMPLES to a folder of real packing slips')
 class RealSamplesTest(unittest.TestCase):

@@ -19,6 +19,10 @@ class Box(NamedTuple):
     top: float
     right: float
     bottom: float
+    plain: bool = True  # Upright, unslanted and mapped to a known character.
+
+
+UNKNOWN = '\ufffd'
 
 
 def _glyphs(container, height):
@@ -28,13 +32,16 @@ def _glyphs(container, height):
         elif isinstance(item, LTChar):
             a, b, c, d = item.matrix[:4]
             text = item.get_text()
-            # pdfminer already applied /Rotate. Never skip a sideways run
-            # that might identify a second order.
-            if (not item.upright or a <= 0 or d <= 0 or abs(b) > 1e-6 or abs(c) > 1e-6
-                    or not all(map(isfinite, item.bbox)) or not text or text.startswith('(cid:')):
-                raise ValueError('Unsupported text orientation or glyph')
-            yield Box(text.translate(LIGATURES), item.x0, height - item.y1,
-                      item.x1, height - item.y0)
+            if not all(map(isfinite, item.bbox)) or not text:
+                raise ValueError('Unsupported glyph')
+            known = not text.startswith('(cid:')
+            # pdfminer already applied /Rotate. Slanted text still reads from
+            # left to right. Anything turned further is kept apart.
+            readable = a > 0 and d > 0 and abs(b) <= 1e-6
+            yield readable, Box(
+                text.translate(LIGATURES) if known else UNKNOWN,
+                item.x0, height - item.y1, item.x1, height - item.y0,
+                plain=known and readable and abs(c) <= 1e-6)
 
 
 def _rows(boxes):
@@ -77,9 +84,14 @@ class SlipPage:
             PDFPageInterpreter(resources, device).process_page(page)
             layout = device.get_result()
             self.width, self.height = layout.width, layout.height
-            self.glyphs = list(_glyphs(layout, self.height))
+            self.glyphs, self.turned = [], []
+            for readable, box in _glyphs(layout, self.height):
+                (self.glyphs if readable else self.turned).append(box)
         self.words = list(_words(self.glyphs))
         self.text = _text(self.words)
+        # In drawing order and without spaces. Enough to notice an order number
+        # or page count in text that is turned on its side.
+        self.turned_text = ''.join(''.join(g.text for g in self.turned).split())
 
     def crop_text(self, left, top, right, bottom):
         if not (0 <= left < right <= self.width and 0 <= top < bottom <= self.height):
@@ -87,9 +99,11 @@ class SlipPage:
         # Clip glyphs before splitting words so neighboring columns do not
         # influence the address, even if both use the same text operator.
         clipped = []
-        for g in self.glyphs:
+        for g in self.glyphs + self.turned:
             x0, y0 = max(left, g.left), max(top, g.top)
             x1, y1 = min(right, g.right), min(bottom, g.bottom)
             if x0 <= x1 and y0 <= y1 and (x0 < x1 or y0 < y1):
+                if not g.plain and not g.text.isspace():
+                    raise ValueError('Unsupported text in the address; nothing was printed')
                 clipped.append(Box(g.text, x0, y0, x1, y1))
         return _text(_words(clipped))

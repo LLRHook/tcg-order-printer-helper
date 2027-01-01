@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from pypdf import PdfReader, PdfWriter, Transformation
 
-from fixtures import ADDRESS, ORDER_A as OID, ORDER_B as OTHER, draw_pdf, slip
+from fixtures import ADDRESS, ORDER_A as OID, ORDER_B as OTHER, TextDocument, draw_pdf, slip
 from tcg_order_printer_helper import core
 
 RETURN = ['Example Store', '1 Example St', 'Example City, VA 00000']
@@ -41,6 +41,56 @@ class SlipTests(unittest.TestCase):
         for extra in [' '.join('Order Number: ' + OTHER), 'P a g e  1  o f  2', 'Ship To:']:
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 core.parse(self.slip([(310, 72, extra)]))
+
+    def decorated(self, *extra, address=('Zoë (Test)', '123 Example St', 'Example City, VA 00000')):
+        """A slip plus raw text runs, each given as a text matrix and a string."""
+        doc = TextDocument()
+        for x, top, text in [(30, 37, 'Order Number: ' + OID), (470, 37, 'Page 1 of 1'), (30, 72, 'Ship To:'),
+                             *((30, 88 + 14 * i, line) for i, line in enumerate(address)), (30, 144, 'Order Details')]:
+            doc.drawString(x, 792 - top, text)
+        for matrix, text in extra:
+            doc.runs.append(f'BT /H 10 Tf {matrix} Tm ({text}) Tj ET\n'.encode('cp1252'))
+        doc.showPage()
+        return self.source(doc.data())
+
+    def test_turned_and_slanted_decoration_is_ignored(self):
+        sideways, upside_down, slanted = '0 1 -1 0 590 300', '-1 0 0 -1 500 300', '1 0 .2 1 300 420'
+        path = self.decorated((sideways, 'TCGplayer'), (upside_down, 'Thank you'), (slanted, 'Foil'),
+                              ('0 -1 1 0 580 500', OID))
+        groups = core.parse(path)
+        self.assertEqual(groups[0]['address'], ['Zoë (Test)', '123 Example St', 'Example City, VA 00000'])
+        out = core.build(path, self.root / 'out.pdf', groups, {'return_address': RETURN})
+        self.assertIn('TCGplayer', PdfReader(out).pages[0].extract_text())
+
+    def test_turned_text_cannot_hide_an_order_a_page_count_or_part_of_the_address(self):
+        for name, matrix, text in [
+            ('second order sideways', '0 1 -1 0 590 300', 'Order Number: ' + OTHER),
+            ('second order drawn backwards', '-1 0 0 -1 500 300', OTHER[::-1]),
+            ('page count sideways', '0 1 -1 0 590 300', 'Page 1 of 2'),
+            ('second order slanted', '1 0 .2 1 300 420', 'Order Number: ' + OTHER),
+            ('slanted digit completing the page count', '1 0 .2 1 521 755', '2'),
+            ('sideways text in the address', '0 1 -1 0 200 680', 'Apt 3'),
+            ('slanted text in the address', '1 0 .2 1 150 690', 'Apt 3'),
+        ]:
+            with self.subTest(name), self.assertRaises(ValueError):
+                core.parse(self.decorated((matrix, text)))
+
+    def test_unknown_characters_are_ignored_only_away_from_what_matters(self):
+        original = core.SlipPage.__init__.__globals__['_glyphs']
+
+        def unmapped(near):
+            def glyphs(layout, height):
+                for readable, box in original(layout, height):
+                    yield readable, box._replace(text='\ufffd', plain=False) if box.text == near else box
+            return patch.dict(core.SlipPage.__init__.__globals__, _glyphs=glyphs)
+        path = self.slip([(300, 400, '#'), (300, 500, 'Card')])
+        with unmapped('#'):
+            self.assertEqual(len(core.parse(path)), 1)
+        path = self.slip([(530, 37, '#')])
+        with unmapped('#'), self.assertRaisesRegex(ValueError, 'unreadable'):
+            core.parse(path)
+        with unmapped('Z'), self.assertRaisesRegex(ValueError, 'address'):
+            core.parse(self.slip())
 
     def test_second_city_and_unresolved_pagination_digit_are_refused(self):
         with self.assertRaisesRegex(ValueError, 'Address'):

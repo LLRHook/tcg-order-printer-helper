@@ -23,7 +23,7 @@ The setup wizard asks for:
 
 It then registers the helper with every supported browser it finds and can print a test label. Restart the browser and click **Check connection** on the extension's setup page.
 
-Re-run `./install.sh` any time to upgrade or change settings.
+Re-run `./install.sh` any time to upgrade or change settings. The print history keeps its original tables, so you can go back to an earlier copy of the helper without losing it.
 
 ## Commands
 
@@ -51,7 +51,8 @@ file. The parser still checks page identity, pagination and address extraction.
 The result contains only page counts and an interleaving flag. It excludes order
 IDs, addresses and the source path. The original PDF still contains customer data.
 
-Open **Plan a batch** in the TCG Order Printer extension’s offline rehearsal and
+If your TCG Order Printer extension has **Plan a batch** in its offline rehearsal
+(older versions do not), open it and
 select the saved counts. The list follows first appearance in the PDF. A two-page
 order uses three 4×6 sheets. A 60-page order and a five-page order use 67 sheets.
 
@@ -70,7 +71,7 @@ The extension captures the packing-slip PDF that TCGplayer's own **Print Default
 - sends slip + label to your printer as one CUPS job, and
 - records each click by request ID so a retry never prints twice.
 
-The helper uses pdfminer.six to read text by position and pypdf to copy the slip pages and draw the label. It checks that both libraries see the same pages in the same order. The label uses built-in Helvetica fonts, so addresses must fit the label and use Windows-1252 characters. If the helper refuses a slip, check the order and use TCGplayer’s **Print Default** to print it manually.
+The helper uses pdfminer.six to read text by position and pypdf to copy the slip pages and draw the label. It checks that both libraries see the same pages in the same order. The label uses built-in Helvetica fonts, so addresses must fit the label and use Windows-1252 characters. Turned or slanted decoration elsewhere on the slip is fine, but the address itself must be upright. If the helper refuses a slip, check the order and use TCGplayer’s **Print Default** to print it manually.
 
 Each print request carries one order. The native message limit is 24 MiB and the decoded PDF limit is 16 MiB. All pages in the order must be present and in sequence.
 
