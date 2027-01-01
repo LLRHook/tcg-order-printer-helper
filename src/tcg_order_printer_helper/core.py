@@ -17,6 +17,8 @@ DEFAULT_STATE = Path.home() / 'Library/Application Support/TCGOrderPrinter'
 ORDER = re.compile(r'Order\s*Number\s*:\s*([A-Z0-9]{8}-[A-Z0-9]{6}-[A-Z0-9]{5})', re.I)
 PAGINATION = re.compile(r'Page\s*(\d+)\s*of\s*(\d+)', re.I)
 ORDER_ID = re.compile(r'[A-Z0-9]{8}-[A-Z0-9]{6}-[A-Z0-9]{5}', re.I)
+# An order number or page count, even when one of its own characters is unreadable.
+IDENTITY = re.compile(ORDER_ID.pattern + r'|Order\s*Number\s*:|Page\s*\S+\s*of\s*\S', re.I)
 CITY = re.compile(r'^.+,\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?$')
 # 4x6 in label media, in PDF points.
 LABEL_W, LABEL_H = 288, 432
@@ -186,8 +188,8 @@ def _parse_pdf(reader):
         if (any(PAGINATION.search(t) for t in turned)
                 or {v.upper() for t in turned for v in ORDER_ID.findall(t)} - {oid}):
             raise ValueError(f'Page {index+1} has another order number or a page count in turned text')
-        if any(UNKNOWN in line and (ORDER_ID.search(line) or PAGINATION.search(line)) for line in text.splitlines()):
-            raise ValueError(f'Page {index+1} has an unreadable character beside its order number or page count')
+        if any(UNKNOWN in line and IDENTITY.search(line) for line in text.splitlines()):
+            raise ValueError(f'Page {index+1} has an unreadable character in or beside an order number or page count')
         n, total = map(int, pg[0].groups())
         group = groups.setdefault(oid, dict(id=oid, pages=[], pagination=[], address=None))
         group['pages'].append(index)

@@ -89,6 +89,10 @@ class SlipTests(unittest.TestCase):
         path = self.slip([(530, 37, '#')])
         with unmapped('#'), self.assertRaisesRegex(ValueError, 'unreadable'):
             core.parse(path)
+        for extra in [(30, 300, 'Order Number: ' + OTHER.replace('5', '#')), (470, 755, 'Page # of 2')]:
+            path = self.slip([extra])
+            with self.subTest(extra=extra), unmapped('#'), self.assertRaisesRegex(ValueError, 'unreadable'):
+                core.parse(path)
         with unmapped('Z'), self.assertRaisesRegex(ValueError, 'address'):
             core.parse(self.slip())
 
