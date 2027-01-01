@@ -1,5 +1,5 @@
 """Native TCGplayer packing slip + matched address label, submitted to CUPS."""
-import collections, contextlib, datetime, hashlib, http.client, json, os, re, socket, sqlite3, struct, subprocess, time, uuid
+import collections, contextlib, datetime, hashlib, http.client, json, os, re, socket, sqlite3, struct, subprocess, sys, time, uuid
 from itertools import zip_longest
 from pathlib import Path
 
@@ -208,6 +208,47 @@ def parse(path):
             raise ValueError('Download is incomplete: missing PDF end marker')
         stream.seek(0)
         return _parse_pdf(PdfReader(stream))
+
+def slip_plan(path):
+    """Return counts in first-appearance order. No identifiers or addresses."""
+    groups = parse(path)
+    counts = [len(group['pages']) for group in groups]
+    pages = sum(counts)
+    original = (page for group in groups for page in group['pages'])
+    interleaved = any(index != page for index, page in enumerate(original))
+    return {
+        'format': 'tcg-slip-plan/v1',
+        'slips': counts,
+        'interleaved': interleaved,
+        'inputPages': pages,
+        'outputPages': pages + len(counts),
+    }
+
+
+def write_plan(source, destination=None):
+    """CLI only. Do not emit parser warnings, filenames or customer data."""
+    try:
+        with open(os.devnull, 'w') as quiet, contextlib.redirect_stderr(quiet), contextlib.redirect_stdout(quiet):
+            report = slip_plan(source)
+    except Exception:
+        print('Cannot plan this export. Check the complete order pages in an unencrypted PDF.', file=sys.stderr)
+        return 1
+
+    text = json.dumps(report, separators=(',', ':')) + '\n'
+    if destination is None:
+        sys.stdout.write(text)
+        return 0
+    if destination.suffix.lower() != '.json':
+        print('Choose a new .json destination.', file=sys.stderr)
+        return 1
+    try:
+        with destination.open('x', encoding='utf-8', newline='\n') as output:
+            output.write(text)
+    except OSError:
+        print('Could not save. Choose a new, writable .json destination.', file=sys.stderr)
+        return 1
+    return 0
+
 
 def _write_atomic_private(output, write_fn):
     output = Path(output)

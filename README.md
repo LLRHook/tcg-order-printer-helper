@@ -28,12 +28,38 @@ Re-run `./install.sh` any time to upgrade or change settings.
 ## Commands
 
 ```sh
-H="$HOME/Library/Application Support/TCGOrderPrinter/runtime/bin/python -m tcg_order_printer_helper"
-$H setup              # re-run the wizard
-$H doctor             # check config, printer and browser registration
-$H printers           # list printers
-$H uninstall [--purge]  # unregister; --purge also deletes settings and history
+H="$HOME/Library/Application Support/TCGOrderPrinter/runtime/bin/python"
+"$H" -m tcg_order_printer_helper setup     # re-run the wizard
+"$H" -m tcg_order_printer_helper doctor    # check config, printer and browser registration
+"$H" -m tcg_order_printer_helper printers  # list printers
+"$H" -m tcg_order_printer_helper uninstall # unregister without deleting local history
 ```
+
+The optional `--purge` flag on uninstall also deletes settings and history.
+
+## Count sheets without printing
+
+With the helper installed, use the same Python path as above and an export you
+choose. The command works without printer setup, settings, history or a queue.
+
+```sh
+"$H" -m tcg_order_printer_helper plan "slips.pdf" --save "batch.json"
+```
+
+Omit `--save` to see the JSON in the terminal. The destination must be a new JSON
+file. The parser still checks page identity, pagination and address extraction.
+The result contains only page counts and an interleaving flag. It excludes order
+IDs, addresses and the source path. The original PDF still contains customer data.
+
+Open **Plan a batch** in the TCG Order Printer extension’s offline rehearsal and
+select the saved counts. The list follows first appearance in the PDF. A two-page
+order uses three 4×6 sheets. A 60-page order and a five-page order use 67 sheets.
+
+The separate Print Both bundle accepts at most 64 native pages per input. This
+helper retains its existing behavior above that limit. If the planner suggests
+multiple exports, request complete orders in each export. When pages interleave,
+a consecutive range of PDF pages can separate an order from its other pages.
+The estimate cannot verify stock, physical alignment or a completed print.
 
 ## How it works
 
