@@ -7,16 +7,16 @@ STATE="$HOME/Library/Application Support/TCGOrderPrinter"
 
 if [[ "$(uname)" != Darwin ]]; then echo "The helper currently supports macOS only." >&2; exit 1; fi
 
-# Prefer interpreters that survive package-manager upgrades; need 3.10+.
+# Prefer interpreters that survive package-manager upgrades; need 3.11+.
 PY=""
 for candidate in /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
                  /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
-  if [[ -x "$candidate" ]] && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+  if [[ -x "$candidate" ]] && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
     PY="$candidate"; break
   fi
 done
 if [[ -z "$PY" ]]; then
-  echo "Python 3.10 or newer is required. Install it from https://www.python.org/downloads/macos/ and run this again." >&2
+  echo "Python 3.11 or newer is required. Install it from https://www.python.org/downloads/macos/ and run this again." >&2
   exit 1
 fi
 

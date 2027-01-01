@@ -2,7 +2,7 @@
 import json, os, re, sys, tempfile
 from pathlib import Path
 from . import core
-from .native_host import HOST_NAME, EXTENSION_ORIGIN
+from .native_host import HOST_NAME
 
 # ID of the unpacked development build (pinned by the manifest `key`). The Web
 # Store build gets its own ID, which the extension's setup page displays.
@@ -52,11 +52,17 @@ def unregister():
         if path.exists(): path.unlink(); removed.append(browser)
     return removed
 
-def test_print(conf):
+def sample_label(conf):
+    """Use the actual renderer for both setup checks and optional test prints."""
+    from pypdf import PdfWriter
+    writer=PdfWriter()
     sample=['Test Recipient','123 Example St','Springfield, IL 62701']
+    core.label(sample,conf['return_address'],'TEST0000-000000-00000',writer=writer)
+    return writer
+
+def test_print(conf):
     with tempfile.TemporaryDirectory() as tmp:
-        from pypdf import PdfWriter
-        writer=PdfWriter(); writer.add_page(core.label(sample,conf['return_address'],'TEST0000-000000-00000'))
+        writer=sample_label(conf)
         path=Path(tmp)/'test-label.pdf'
         with open(path,'wb') as stream: writer.write(stream)
         return core.submit(path,conf,'TCG Order Printer test label')
@@ -122,8 +128,12 @@ def run(state,printer=None,return_address=None,extension_ids=None,interactive=Tr
     conf={**existing,'printer':printer,'return_address':return_address,'extension_ids':extension_ids,
           'lp_options':existing.get('lp_options',core.DEFAULT_LP_OPTIONS),
           'retention_days':existing.get('retention_days',core.DEFAULT_RETENTION_DAYS)}
-    try: core.save_config(state,conf)
-    except core.SetupRequired as error: raise SystemExit(f'Setup incomplete: {error}')
+    try:
+        core.validate_config(conf)
+        sample_label(conf)
+    except (core.SetupRequired, ValueError) as error:
+        raise SystemExit(f'Setup incomplete: {error}. Check your return address.') from error
+    core.save_config(state,conf)
     browsers=register(state,extension_ids)
     if not browsers: raise SystemExit('No supported browser found (Chrome, Edge, Brave, Arc, Vivaldi, Chromium, Helium).')
     print(f'\nSaved. Printer: {printer}. Registered with: {", ".join(browsers)}.')
